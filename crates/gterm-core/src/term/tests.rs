@@ -1,0 +1,170 @@
+use super::*;
+use crate::grid::Grid;
+
+fn feed(term: &mut Term, s: &str) {
+    term.advance(s.as_bytes());
+}
+
+fn screen_text(term: &Term) -> Vec<String> {
+    let g = term.grid();
+    let rows = g.rows();
+    let mut out = Vec::new();
+    for i in 0..rows {
+        let abs = g.total_lines() - rows as u64 + i as u64;
+        out.push(g.line(abs).unwrap().text());
+    }
+    out
+}
+
+#[test]
+fn renders_plain_text() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "hello world\r\n");
+    assert_eq!(screen_text(&t)[0], "hello world");
+    assert_eq!(t.take_events(), vec![]);
+}
+
+#[test]
+fn sgr_colors_and_attributes() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "\x1b[1;31mred-bold\x1b[0m plain");
+    let cells = t.grid().line(t.grid().last_abs()).unwrap().cells();
+    assert!(cells[0].style.bold);
+    assert_eq!(cells[0].style.fg, Color::Indexed(1));
+    assert_eq!(cells[10].style.fg, Color::Default);
+    assert!(!cells[10].style.bold);
+}
+
+#[test]
+fn cursor_positioning_and_erase() {
+    let mut t = Term::new(20, 5, 100);
+    feed(&mut t, "\x1b[2;3HX");
+    assert_eq!(screen_text(&t)[1], "  X");
+    feed(&mut t, "\x1b[2J");
+    assert_eq!(screen_text(&t)[1], "");
+}
+
+#[test]
+fn wrap_and_scrollback() {
+    let mut t = Term::new(10, 3, 100);
+    for i in 0..10 {
+        feed(&mut t, &format!("L{i:02}\r\n"));
+    }
+    // 10 lines written into a 3-row screen: 10 land in scrollback.
+    let g = t.grid();
+    assert_eq!(g.total_lines(), 13); // 10 scrollback + 3 screen rows
+    assert_eq!(g.line(0).unwrap().text(), "L00");
+    assert_eq!(g.line(9).unwrap().text(), "L09");
+}
+
+#[test]
+fn long_line_wraps_without_crlf() {
+    let mut t = Term::new(5, 3, 100);
+    feed(&mut t, "abcdefgh");
+    assert_eq!(screen_text(&t)[0], "abcde");
+    assert_eq!(screen_text(&t)[1], "fgh");
+}
+
+#[test]
+fn wide_char_occupies_two_cells() {
+    let mut t = Term::new(10, 3, 100);
+    feed(&mut t, "漢字");
+    let row = t.grid().line(t.grid().last_abs()).unwrap();
+    let cells = row.cells();
+    assert_eq!(cells[0].content, crate::style::CellContent::Char('漢'));
+    assert_eq!(cells[1].content, crate::style::CellContent::WideContinuation);
+    assert_eq!(row.text(), "漢字");
+}
+
+#[test]
+fn osc133_full_lifecycle_emits_events() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "\x1b]133;A\x07");
+    feed(&mut t, "~ $ ");
+    feed(&mut t, "\x1b]133;B\x07");
+    feed(&mut t, "ls -la");
+    feed(&mut t, "\x1b]133;C\x07");
+    feed(&mut t, "\r\nfile1\r\nfile2\r\n");
+    feed(&mut t, "\x1b]133;D;0\x07");
+    let events = t.take_events();
+    assert_eq!(
+        events,
+        vec![
+            TermEvent::PromptStart(None),
+            TermEvent::CommandStart(String::new()),
+            TermEvent::OutputStart,
+            TermEvent::CommandFinished(0),
+        ]
+    );
+}
+
+#[test]
+fn osc133_git_metadata_parsed() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "\x1b]133;A;git=main:1\x07");
+    let events = t.take_events();
+    assert_eq!(
+        events[0],
+        TermEvent::PromptStart(Some(GitInfo {
+            branch: "main".into(),
+            dirty: true
+        }))
+    );
+}
+
+#[test]
+fn osc133_nonzero_exit() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;2\x07");
+    assert!(t
+        .take_events()
+        .contains(&TermEvent::CommandFinished(2)));
+}
+
+#[test]
+fn dsr_cursor_report_response() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "\x1b[5;10H\x1b[6n");
+    let resp = t.take_responses();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(resp[0].0, b"\x1b[5;10R".to_vec());
+}
+
+#[test]
+fn title_and_cwd_events() {
+    let mut t = Term::new(80, 24, 1000);
+    feed(&mut t, "\x1b]0;my title\x07");
+    feed(&mut t, "\x1b]7;file:///Users/x/dev\x07");
+    let events = t.take_events();
+    assert_eq!(
+        events,
+        vec![
+            TermEvent::Title("my title".into()),
+            TermEvent::Cwd("file:///Users/x/dev".into()),
+        ]
+    );
+}
+
+#[test]
+fn grid_text_range_and_eviction() {
+    let mut t = Term::new(10, 3, 5);
+    for i in 0..20 {
+        feed(&mut t, &format!("row{i:03}\r\n"));
+    }
+    let g = t.grid();
+    assert_eq!(g.total_lines(), 23);
+    // Scrollback cap 5 + 3 screen rows = 8 lines retained.
+    assert!(g.line(0).is_none());
+    assert_eq!(g.line(20).unwrap().text(), "");
+    let txt = g.text_range(17, 19).unwrap();
+    assert!(txt.contains("row017"));
+}
+
+#[test]
+fn resize_refits_lines() {
+    let mut t = Term::new(10, 3, 100);
+    feed(&mut t, "0123456789\r\n");
+    t.resize(20, 4);
+    let g = t.grid();
+    assert_eq!(g.line(g.last_abs() - 1).unwrap().text(), "0123456789");
+}

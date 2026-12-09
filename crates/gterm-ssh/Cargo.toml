@@ -1,0 +1,13 @@
+[package]
+name = "gterm-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gterm-core = { workspace = true }
+russh = { workspace = true }
+russh-sftp = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+dirs = { workspace = true }

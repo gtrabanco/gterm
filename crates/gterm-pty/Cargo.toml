@@ -1,0 +1,9 @@
+[package]
+name = "gterm-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gterm-core = { workspace = true }
+portable-pty = { workspace = true }

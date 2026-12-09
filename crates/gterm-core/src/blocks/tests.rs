@@ -1,0 +1,186 @@
+use super::*;
+use crate::term::Term;
+
+/// Feeds bytes, then delivers the events they produced with the grid state
+/// as of that chunk — exactly what the app loop does.
+fn step(term: &mut Term, tracker: &mut BlockTracker, bytes: &[u8]) {
+    term.advance(bytes);
+    let events = term.take_events();
+    tracker.on_events(&events, term.grid());
+}
+
+/// Runs full prompt/command/output/finish cycles the way the injected zsh
+/// integration does.
+fn run_osc_cycle(commands: &[(&str, &str, i32)], extra_prompt: &str) -> (BlockTracker, Term) {
+    let mut term = Term::new(80, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    for (cmd, output, code) in commands {
+        step(&mut term, &mut tracker, format!("\x1b]133;A{extra_prompt}\x07").as_bytes());
+        step(&mut term, &mut tracker, b"~ $ ");
+        step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+        step(&mut term, &mut tracker, cmd.as_bytes());
+        step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+        let crlf_output = output.replace('\n', "\r\n");
+        step(&mut term, &mut tracker, format!("\r\n{crlf_output}\r\n").as_bytes());
+        step(&mut term, &mut tracker, format!("\x1b]133;D;{code}\x07").as_bytes());
+    }
+    (tracker, term)
+}
+
+#[test]
+fn osc_blocks_capture_command_exit_and_text() {
+    let (tracker, term) = run_osc_cycle(&[("ls -la", "file1\nfile2", 0)], "");
+    let blocks = tracker.blocks();
+    assert_eq!(blocks.len(), 1);
+    let b = &blocks[0];
+    assert_eq!(b.command, "ls -la");
+    assert_eq!(b.exit_code, Some(0));
+    assert_eq!(b.state, BlockState::Finished);
+    assert_eq!(b.source, BlockSource::Osc);
+    let text = b.text.as_deref().unwrap();
+    assert!(text.starts_with("~ $ ls -la"));
+    assert!(text.contains("file1"));
+    assert!(text.contains("file2"));
+    assert_eq!(b.output_text(), "file1\nfile2");
+    // The block ends before the line the next prompt will print on.
+    assert_eq!(b.end_abs, 2);
+    assert_eq!(term.grid().cursor_abs(), b.end_abs + 1);
+}
+
+#[test]
+fn multiple_blocks_stay_in_order() {
+    let (tracker, _) = run_osc_cycle(
+        &[
+            ("echo one", "one", 0),
+            ("false", "", 1),
+            ("echo three", "three", 0),
+        ],
+        "",
+    );
+    let blocks = tracker.blocks();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].command, "echo one");
+    assert_eq!(blocks[1].command, "false");
+    assert_eq!(blocks[1].exit_code, Some(1));
+    assert_eq!(blocks[1].state, BlockState::Failed);
+    assert_eq!(blocks[2].command, "echo three");
+    assert!(blocks[0].end_abs < blocks[1].start_abs);
+    assert!(blocks[1].end_abs < blocks[2].start_abs);
+}
+
+#[test]
+fn git_metadata_attached_to_blocks() {
+    let (tracker, _) = run_osc_cycle(&[("ls", "", 0)], ";git=feature/blocks:0");
+    let b = &tracker.blocks()[0];
+    assert_eq!(
+        b.git,
+        Some(GitInfo {
+            branch: "feature/blocks".into(),
+            dirty: false
+        })
+    );
+}
+
+#[test]
+fn heuristic_fallback_brackets_blocks() {
+    // No OSC at all: plain prompt output, like a shell without integration.
+    let mut term = Term::new(80, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    for (cmd, output) in [("ls -la", "total 0"), ("echo hi", "hi")] {
+        step(&mut term, &mut tracker, b"~ $ ");
+        step(&mut term, &mut tracker, cmd.as_bytes());
+        step(&mut term, &mut tracker, b"\r\n");
+        step(&mut term, &mut tracker, output.as_bytes());
+        step(&mut term, &mut tracker, b"\r\n");
+    }
+    // Heuristic blocks close when the next prompt line appears; the second
+    // block stays open until then.
+    assert!(!tracker.saw_osc());
+    // First block is closed when the second prompt line appears.
+    let blocks = tracker.blocks();
+    assert!(blocks.len() >= 1, "expected at least one heuristic block");
+    assert_eq!(blocks[0].source, BlockSource::Heuristic);
+    assert_eq!(blocks[0].command, "ls -la");
+    let text = blocks[0].text.as_deref().unwrap();
+    assert!(text.starts_with("~ $ ls -la"));
+    assert!(text.contains("total 0"));
+    assert!(blocks[0].exit_code.is_none());
+}
+
+#[test]
+fn heuristic_ignores_output_that_looks_like_prompt_markers() {
+    // Common false positive: lines ending in `$` inside heredocs or prices.
+    let mut term = Term::new(80, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    // Prompt, command `cat file`, output lines without prompt markers,
+    // then a new prompt which must close the block.
+    step(&mut term, &mut tracker, b"$ cat file\r\n");
+    step(&mut term, &mut tracker, b"cost: 42$\r\n");
+    step(&mut term, &mut tracker, b"$ next\r\n");
+    let blocks = tracker.blocks();
+    // The first prompt line at abs 0 is a prompt with command "cat file";
+    // "cost: 42$" is output, not a prompt; "$ next" is the next prompt.
+    let b0 = &blocks[0];
+    assert_eq!(b0.command, "cat file");
+    let text = b0.text.as_deref().unwrap();
+    assert!(text.contains("cost: 42$"), "output inside block");
+    assert!(!text.contains("next"), "next prompt not inside block");
+}
+
+#[test]
+fn osc_takes_precedence_over_heuristics() {
+    let (tracker, _) = run_osc_cycle(&[("ls", "", 0)], "");
+    // Even though output contains a line that looks like a prompt, OSC wins.
+    let mut term = Term::new(80, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07~ $ \x1b]133;B\x07echo weird\x1b]133;C\x07\r\n");
+    step(&mut term, &mut tracker, b"some $ prompt-ish line\r\n");
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let blocks = tracker.blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].source, BlockSource::Osc);
+    assert!(blocks[0].text.as_deref().unwrap().contains("prompt-ish"));
+}
+
+#[test]
+fn copy_output_when_command_line_wraps() {
+    // A long command wraps over two lines; block text starts at the prompt.
+    let mut term = Term::new(20, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"$ ");
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"echo a-very-long-command-value");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    step(&mut term, &mut tracker, b"\r\nok\r\n");
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let b = &tracker.blocks()[0];
+    let text = b.text.as_deref().unwrap();
+    // The snapshot keeps the visual wrap; the command field is unwrapped.
+    assert!(text.contains("a-very-long-c"));
+    assert!(text.contains("ommand-value"));
+    assert_eq!(b.command, "echo a-very-long-command-value");
+    assert!(text.contains("ok"));
+}
+
+#[test]
+fn empty_block_text_when_lines_scrolled_out() {
+    // Extreme case: block range evicted from a tiny scrollback.
+    let mut term = Term::new(10, 3, 2);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"$ ");
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"old");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    // Push > scrollback lines of output.
+    for i in 0..40 {
+        step(&mut term, &mut tracker, format!("out{i}\r\n").as_bytes());
+    }
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let b = &tracker.blocks()[0];
+    assert_eq!(b.text, None);
+    assert_eq!(b.command, "old");
+}
+
+
