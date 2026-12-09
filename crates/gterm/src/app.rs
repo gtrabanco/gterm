@@ -27,6 +27,10 @@ pub struct GtermApp {
     cwd: String,
     /// Manual selection: (abs_line_start, abs_line_end), inclusive.
     selection: Option<(u64, u64)>,
+    /// Hidden focused text field that keeps the OS IME alive (dead keys,
+    /// accented chars) while the terminal owns the keyboard.
+    ime_buffer: String,
+    ime_host: Option<egui::Id>,
 
     /// Block chips hit-tested this frame: (block_id, chip_rect).
     frame_chips: Vec<(u64, Rect)>,
@@ -78,6 +82,8 @@ impl GtermApp {
             last_shown_title: String::new(),
             cwd: String::new(),
             selection: None,
+            ime_buffer: String::new(),
+            ime_host: None,
             frame_chips: Vec::new(),
             block_menu: None,
             ssh: None,
@@ -212,6 +218,7 @@ impl eframe::App for GtermApp {
         self.render_grid(&ctx, ui.painter(), rect, cols, rows);
         self.render_blocks(&ctx, rect, cols, rows);
         self.handle_mouse(ui, rect, rows as usize);
+        self.render_ime_host(ui, &ctx);
         self.render_block_menu(&ctx);
         self.ssh_ui(&ctx);
 
@@ -565,9 +572,11 @@ impl GtermApp {
 
 impl GtermApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // Any focused widget (SSH fields, menus) captures the keyboard.
-        let widget_focused = ctx.memory(|m| m.focused().is_some());
-        if self.ssh_connect_open || widget_focused {
+        // Terminal owns the keyboard unless another widget (SSH fields) has
+        // focus; the hidden IME host counts as the terminal's own focus.
+        let focused = ctx.memory(|m| m.focused());
+        let terminal_owns_keys = focused.is_none() || focused == self.ime_host;
+        if self.ssh_connect_open || !terminal_owns_keys {
             return;
         }
         let m = self.metrics;
@@ -590,6 +599,15 @@ impl GtermApp {
                         }
                     }
                     egui::Event::Paste(text) => {
+                        bytes.extend_from_slice(text.as_bytes());
+                    }
+                    egui::Event::Text(text) => {
+                        // Printable characters (letters, digits, space,
+                        // punctuation) arrive as Text, not as Key.
+                        bytes.extend_from_slice(text.as_bytes());
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                        // Composed input from dead keys / IME (e.g. "é").
                         bytes.extend_from_slice(text.as_bytes());
                     }
                     egui::Event::Key {
@@ -656,6 +674,34 @@ impl GtermApp {
             self.selection = None;
             self.scroll = 0;
             self.write_pty(&bytes);
+        }
+    }
+
+    /// Hidden, focused single-line field. Its only job is to hold keyboard
+    /// focus so macOS enables the IME (dead keys, accented composition) and
+    /// egui emits `Event::Ime(Commit)` for composed text. The terminal
+    /// already consumed the raw events earlier in the frame; whatever the
+    /// field receives is discarded next frame.
+    fn render_ime_host(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.ssh_connect_open {
+            return;
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let owns = focused.is_none() || focused == self.ime_host;
+        if !owns {
+            return;
+        }
+        self.ime_buffer.clear();
+        let out = egui::TextEdit::singleline(&mut self.ime_buffer)
+            .id_salt("gterm-ime-host")
+            .frame(egui::Frame::NONE)
+            .desired_width(2.0)
+            .show(ui);
+        let host_id = out.response.response.id;
+        let refocus = focused.is_none() || focused == Some(host_id);
+        self.ime_host = Some(host_id);
+        if refocus {
+            ctx.memory_mut(|m| m.request_focus(host_id));
         }
     }
 
