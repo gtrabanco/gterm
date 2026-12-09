@@ -36,9 +36,12 @@ pub struct GtermApp {
     ssh: Option<SshClient>,
     ssh_events: Option<Receiver<SshEvent>>,
     ssh_dest_input: String,
+    ssh_cmd_input: String,
     ssh_connect_open: bool,
     ssh_status: Vec<String>,
     ssh_progress: Option<(u64, u64)>,
+    /// Block ids created from SSH exec output; their rerun goes to SSH.
+    ssh_block_ids: std::collections::HashSet<u64>,
 }
 
 impl GtermApp {
@@ -80,9 +83,11 @@ impl GtermApp {
             ssh: None,
             ssh_events: None,
             ssh_dest_input: String::new(),
+            ssh_cmd_input: String::new(),
             ssh_connect_open: false,
             ssh_status: Vec::new(),
             ssh_progress: None,
+            ssh_block_ids: std::collections::HashSet::new(),
         }
     }
 
@@ -122,6 +127,7 @@ impl GtermApp {
                 Ok(SshEvent::ExecStarted(cmd)) => {
                     // Print a synthetic prompt line so the block tracker can
                     // bracket the command + output like a local block.
+                    self.ssh_block_ids.insert(self.tracker.peek_next_id());
                     let line = format!("\r\n\x1b[90mssh $\x1b[0m {}\r\n", cmd);
                     self.term.advance(line.as_bytes());
                     self.tracker.on_events(
@@ -413,7 +419,13 @@ impl GtermApp {
                         self.block_menu = None;
                     }
                     if ui.button("Rerun").clicked() {
-                        self.write_pty(format!("{}\r", block.command).as_bytes());
+                        if self.ssh_block_ids.contains(&id) {
+                            if let Some(ssh) = &self.ssh {
+                                ssh.send(SshOp::Exec(block.command.clone()));
+                            }
+                        } else {
+                            self.write_pty(format!("{}\r", block.command).as_bytes());
+                        }
                         self.block_menu = None;
                     }
                 });
@@ -470,6 +482,25 @@ impl GtermApp {
                     ui.vertical(|ui| {
                         for line in self.ssh_status.iter().rev().take(5) {
                             ui.monospace(line);
+                        }
+                        // Remote exec input while a connection is active.
+                        if self.ssh.is_some() {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("ssh $");
+                                let resp = ui.text_edit_singleline(&mut self.ssh_cmd_input);
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                if (enter || ui.button("Run").clicked())
+                                    && !self.ssh_cmd_input.trim().is_empty()
+                                {
+                                    let cmd = self.ssh_cmd_input.trim().to_string();
+                                    if let Some(ssh) = &self.ssh {
+                                        ssh.send(SshOp::Exec(cmd));
+                                    }
+                                    self.ssh_cmd_input.clear();
+                                }
+                            });
                         }
                         if ui.small_button("Dismiss").clicked() {
                             self.ssh_status.clear();
@@ -528,8 +559,9 @@ impl GtermApp {
 
 impl GtermApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // The SSH window captures keyboard while open.
-        if self.ssh_connect_open {
+        // Any focused widget (SSH fields, menus) captures the keyboard.
+        let widget_focused = ctx.memory(|m| m.focused().is_some());
+        if self.ssh_connect_open || widget_focused {
             return;
         }
         let m = self.metrics;

@@ -104,6 +104,12 @@ impl BlockTracker {
         self.saw_osc
     }
 
+    /// The id the next block will get; lets callers correlate external
+    /// events (e.g. SSH exec) with the block created from them.
+    pub fn peek_next_id(&self) -> u64 {
+        self.next_id
+    }
+
     /// Feed terminal events plus the grid state they correspond to. Must be
     /// called with events in order, after the bytes were fed to the `Term`.
     pub fn on_events(&mut self, events: &[TermEvent], grid: &Grid) {
