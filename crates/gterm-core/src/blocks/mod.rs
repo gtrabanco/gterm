@@ -111,6 +111,13 @@ impl BlockTracker {
         self.saw_osc
     }
 
+    /// Id of the currently open block, if any. Callers use it to correlate
+    /// external facts (e.g. wall-clock timestamps) with the block that is
+    /// being built.
+    pub fn open_block_id(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.id)
+    }
+
     /// The id the next block will get; lets callers correlate external
     /// events (e.g. SSH exec) with the block created from them.
     pub fn peek_next_id(&self) -> u64 {

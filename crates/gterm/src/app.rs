@@ -32,9 +32,13 @@ pub struct GtermApp {
     ime_buffer: String,
     ime_host: Option<egui::Id>,
 
-    /// Block chips hit-tested this frame: (block_id, chip_rect).
-    frame_chips: Vec<(u64, Rect)>,
-    block_menu: Option<(u64, Pos2)>,
+    /// Vertical layout for this frame: absolute end-line of every block;
+    /// rows below a boundary shift down one GAP (the margin between boxes).
+    frame_boundaries: Vec<u64>,
+    /// Wall-clock start of the currently building blocks, by id.
+    block_started: std::collections::HashMap<u64, std::time::Instant>,
+    /// Measured duration per closed block, by id.
+    block_duration: std::collections::HashMap<u64, std::time::Duration>,
 
     // SSH
     ssh: Option<SshClient>,
@@ -84,8 +88,9 @@ impl GtermApp {
             selection: None,
             ime_buffer: String::new(),
             ime_host: None,
-            frame_chips: Vec::new(),
-            block_menu: None,
+            frame_boundaries: Vec::new(),
+            block_started: std::collections::HashMap::new(),
+            block_duration: std::collections::HashMap::new(),
             ssh: None,
             ssh_events: None,
             ssh_dest_input: String::new(),
@@ -109,12 +114,27 @@ impl GtermApp {
         while let Ok(chunk) = self.pty_out.try_recv() {
             self.term.advance(&chunk);
             let events = self.term.take_events();
-            self.tracker.on_events(&events, self.term.grid());
-            for ev in &events {
-                match ev {
-                    TermEvent::Title(t) => self.title = t.clone(),
-                    TermEvent::Cwd(uri) => self.cwd = uri.clone(),
-                    _ => {}
+            // One event at a time so timestamps land on the exact block id.
+            for ev in events {
+                if let TermEvent::Title(t) = &ev {
+                    self.title = t.clone();
+                }
+                if let TermEvent::Cwd(uri) = &ev {
+                    self.cwd = uri.clone();
+                }
+                let is_start = matches!(ev, TermEvent::CommandStart { .. });
+                let is_done = matches!(ev, TermEvent::CommandFinished { .. });
+                self.tracker.on_events(&[ev], self.term.grid());
+                if is_start {
+                    if let Some(id) = self.tracker.open_block_id() {
+                        self.block_started.entry(id).or_insert_with(std::time::Instant::now);
+                    }
+                } else if is_done {
+                    if let Some(b) = self.tracker.blocks().last() {
+                        if let Some(t0) = self.block_started.remove(&b.id) {
+                            self.block_duration.insert(b.id, t0.elapsed());
+                        }
+                    }
                 }
             }
             changed = true;
@@ -208,9 +228,19 @@ impl eframe::App for GtermApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.frame_chips.clear();
         self.handle_dropped_files(&ctx);
         self.handle_keys(&ctx);
+
+        // Block boundaries drive the vertical gap between boxes; computed
+        // once per frame so grid, blocks and cursor agree on row offsets.
+        self.frame_boundaries = self
+            .tracker
+            .blocks()
+            .iter()
+            .map(|b| b.end_abs)
+            .collect::<Vec<u64>>();
+        self.frame_boundaries.sort_unstable();
+        self.frame_boundaries.dedup();
 
         let rect = ui.max_rect();
         let m = self.metrics;
@@ -224,10 +254,9 @@ impl eframe::App for GtermApp {
         }
 
         self.render_grid(&ctx, ui.painter(), rect, cols, rows);
-        self.render_blocks(&ctx, rect, cols, rows);
+        self.render_blocks(&ctx, rect, rows);
         self.handle_mouse(ui, rect, rows as usize);
         self.render_ime_host(ui, &ctx);
-        self.render_block_menu(&ctx);
         self.ssh_ui(&ctx);
 
         if self.title != self.last_shown_title {
@@ -242,6 +271,12 @@ impl eframe::App for GtermApp {
 
 // ---- rendering ----
 
+/// Vertical margin between consecutive block boxes, in points.
+const BLOCK_GAP: f32 = 8.0;
+/// Horizontal body padding: grid text starts this far from the left edge,
+/// so block outlines have inner padding instead of hugging the glyphs.
+const GRID_PAD_X: f32 = 10.0;
+
 impl GtermApp {
     fn first_visible_abs(&self, rows: usize) -> u64 {
         self.term
@@ -249,6 +284,17 @@ impl GtermApp {
             .total_lines()
             .saturating_sub(rows as u64)
             .saturating_sub(self.scroll as u64)
+    }
+
+    /// Screen y of an absolute line: row height plus one BLOCK_GAP for every
+    /// block boundary between the top of the viewport and this line.
+    fn row_y(&self, abs: u64, first: u64, top_y: f32, line_h: f32) -> f32 {
+        let below = |a: u64| {
+            self.frame_boundaries
+                .partition_point(|&b| b < a)
+        };
+        top_y + (abs - first) as f32 * line_h
+            + (below(abs) - below(first)) as f32 * BLOCK_GAP
     }
 
     fn render_grid(
@@ -268,7 +314,7 @@ impl GtermApp {
         for row in 0..rows as u64 {
             let abs = first + row;
             let Some(line) = grid.line(abs) else { continue };
-            let y = rect.min.y + row as f32 * m.height;
+            let y = self.row_y(abs, first, rect.min.y, m.height);
 
             if let Some((s, e)) = selection {
                 if abs >= s.min(e) && abs <= s.max(e) {
@@ -284,7 +330,7 @@ impl GtermApp {
             }
 
             for (start_col, text, style) in styled_runs(line.cells(), cols as usize) {
-                let x = rect.min.x + start_col as f32 * m.width;
+                let x = rect.min.x + GRID_PAD_X + start_col as f32 * m.width;
                 let width = text.chars().count() as f32 * m.width;
                 let fg = theme.resolve(style.fg);
                 if style.bg != gterm_core::Color::Default {
@@ -324,8 +370,8 @@ impl GtermApp {
                 .saturating_sub(rows as u64 + first)
                 + c.row as u64;
             let vrow = vrow.min(rows as u64 - 1);
-            let y = rect.min.y + vrow as f32 * m.height;
-            let x = rect.min.x + c.col as f32 * m.width;
+            let y = self.row_y(first + vrow, first, rect.min.y, m.height);
+            let x = rect.min.x + GRID_PAD_X + c.col as f32 * m.width;
             let blink_on = (ctx.input(|i| i.time) * 2.0) as usize % 2 == 0;
             if blink_on {
                 painter.rect_filled(
@@ -337,7 +383,7 @@ impl GtermApp {
         }
     }
 
-    fn render_blocks(&mut self, ctx: &egui::Context, rect: Rect, _cols: u16, rows: u16) {
+    fn render_blocks(&mut self, ctx: &egui::Context, rect: Rect, rows: u16) {
         if !self.config.block_headers {
             return;
         }
@@ -350,23 +396,24 @@ impl GtermApp {
         let blocks: Vec<Block> = self.tracker.blocks().to_vec();
         let font_size = self.config.font_size;
 
-        // Spacing so the chrome breathes instead of hugging the text.
-        const PAD_X: f32 = 6.0;
-        const PAD_Y: f32 = 3.0;
-        const CHIP_INSET: f32 = 12.0;
+        // Vertical breathing room so the outline never hugs the first line.
+        const PAD_Y: f32 = 4.0;
+        const CHIP_INSET: f32 = 14.0;
         const CHIP_DOT: f32 = 7.0;
         const CHIP_TEXT_GAP: f32 = 10.0;
         const CHIP_PAD_R: f32 = 14.0;
 
         for block in &blocks {
-            let y_top = abs_to_y(block.start_abs, first, rect.min.y, m.height);
-            let y_bottom = abs_to_y(block.end_abs, first, rect.min.y, m.height) + m.height;
+            let y_top = self.row_y(block.start_abs, first, rect.min.y, m.height) - PAD_Y;
+            let y_bottom = self.row_y(block.end_abs, first, rect.min.y, m.height)
+                + m.height
+                + PAD_Y;
             if y_bottom < rect.min.y || y_top > rect.max.y {
                 continue;
             }
             let block_rect = Rect::from_min_max(
-                Pos2::new(rect.min.x + PAD_X, (y_top - PAD_Y).max(rect.min.y)),
-                Pos2::new(rect.max.x - PAD_X, (y_bottom + PAD_Y).min(rect.max.y)),
+                Pos2::new(rect.min.x, y_top.max(rect.min.y)),
+                Pos2::new(rect.max.x, y_bottom.min(rect.max.y)),
             );
             let hovered = hover_pos.map(|p| block_rect.contains(p)).unwrap_or(false);
             if hovered {
@@ -389,9 +436,16 @@ impl GtermApp {
 
             // Header chip: floats above the top border so it never covers
             // the prompt line inside the block. Clamped to the viewport.
+            let dur = self
+                .block_duration
+                .get(&block.id)
+                .map(|d| format_duration(*d));
+            let dur_w = dur.as_deref().map_or(0.0, |s| {
+                s.chars().count() as f32 * m.width * 0.7 + 10.0
+            });
             let text_w = block.command.chars().count() as f32 * m.width * 0.8;
-            let chip_w = (CHIP_INSET + CHIP_DOT + CHIP_TEXT_GAP + text_w + CHIP_PAD_R)
-                .min(block_rect.width() - 16.0);
+            let chip_w = (CHIP_INSET + CHIP_DOT + CHIP_TEXT_GAP + text_w + dur_w + CHIP_PAD_R)
+                .min(block_rect.width() - CHIP_INSET - 8.0);
             let chip_h = (m.height + 10.0).max(24.0);
             let chip_y = if block_rect.min.y - chip_h * 0.5 - 2.0 > rect.min.y + 2.0 {
                 block_rect.min.y - chip_h * 0.5 - 2.0
@@ -417,7 +471,7 @@ impl GtermApp {
                 CHIP_DOT * 0.5,
                 dot,
             );
-            let max_chars = (((chip_w - CHIP_INSET - CHIP_DOT - CHIP_TEXT_GAP - CHIP_PAD_R)
+            let max_chars = (((chip_w - CHIP_INSET - CHIP_DOT - CHIP_TEXT_GAP - dur_w - CHIP_PAD_R)
                 / (m.width * 0.8)) as usize)
                 .max(0);
             painter.text(
@@ -430,6 +484,15 @@ impl GtermApp {
                 FontId::monospace(font_size * 0.8),
                 theme.block_header_fg,
             );
+            if let Some(d) = dur {
+                painter.text(
+                    Pos2::new(chip_rect.right() - CHIP_PAD_R, chip_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    d,
+                    FontId::monospace(font_size * 0.7),
+                    theme.block_header_fg,
+                );
+            }
             if let Some(git) = &block.git {
                 let badge = format!("{}{}", git.branch, if git.dirty { " *" } else { "" });
                 painter.text(
@@ -440,54 +503,65 @@ impl GtermApp {
                     theme.block_border_hover,
                 );
             }
-            self.frame_chips.push((block.id, chip_rect));
+
+            // Action bar, only while hovered, docked inside the top-right
+            // corner of the block (never a persistent popup over it).
+            if hovered {
+                self.render_action_bar(ctx, block_rect, block);
+            }
         }
     }
 
-    fn render_block_menu(&mut self, ctx: &egui::Context) {
-        let Some((id, pos)) = self.block_menu else { return };
-        egui::Area::new(Id::unique(("gterm-menu", id)))
+    /// Compact hover toolbar docked inside the block's top-right corner.
+    /// Real egui widgets, so hit-testing and clicks come for free.
+    fn render_action_bar(&mut self, ctx: &egui::Context, block_rect: Rect, block: &Block) {
+        let m = self.metrics;
+        let bar_font = FontId::monospace(self.config.font_size * 0.72);
+        let cw = m.width * 0.72;
+        let labels = [("copy output", true), ("copy all", true), ("rerun", false)];
+        let btn_pad = 10.0;
+        let bar_w: f32 = labels
+            .iter()
+            .map(|(t, _)| t.chars().count() as f32 * cw + btn_pad * 2.0)
+            .sum::<f32>()
+            + 8.0 * (labels.len() - 1) as f32
+            + 6.0;
+        let bar_pos = Pos2::new(
+            (block_rect.right() - bar_w - 8.0).max(block_rect.left() + 8.0),
+            block_rect.top() + 5.0,
+        );
+        egui::Area::new(Id::unique(("gterm-bar", block.id)))
             .order(Order::Tooltip)
-            .fixed_pos(pos)
+            .fixed_pos(bar_pos)
+            .constrain(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(170.0);
-                    let block = self.tracker.blocks().iter().find(|b| b.id == id).cloned();
-                    let Some(block) = block else { return };
-                    if ui.button("Copy output").clicked() {
-                        ctx.copy_text(block.output_text());
-                        self.block_menu = None;
-                    }
-                    if ui.button("Copy command").clicked() {
-                        ctx.copy_text(block.command.clone());
-                        self.block_menu = None;
-                    }
-                    if ui.button("Copy command + output").clicked() {
-                        ctx.copy_text(block.text.clone().unwrap_or_default());
-                        self.block_menu = None;
-                    }
-                    if ui.button("Rerun").clicked() {
-                        if self.ssh_block_ids.contains(&id) {
-                            if let Some(ssh) = &self.ssh {
-                                ssh.send(SshOp::Exec(block.command.clone()));
+                    ui.style_mut().spacing.item_spacing = Vec2::new(4.0, 0.0);
+                    ui.horizontal(|ui| {
+                        for (label, is_copy) in labels {
+                            if ui.add(egui::Button::new(
+                                egui::RichText::new(label).font(bar_font.clone()),
+                            )).clicked()
+                            {
+                                if is_copy {
+                                    let text = match label {
+                                        "copy output" => block.output_text(),
+                                        "copy all" => block.text.clone().unwrap_or_default(),
+                                        _ => block.command.clone(),
+                                    };
+                                    ctx.copy_text(text);
+                                } else if self.ssh_block_ids.contains(&block.id) {
+                                    if let Some(ssh) = &self.ssh {
+                                        ssh.send(SshOp::Exec(block.command.clone()));
+                                    }
+                                } else {
+                                    self.write_pty(format!("{}\r", block.command).as_bytes());
+                                }
                             }
-                        } else {
-                            self.write_pty(format!("{}\r", block.command).as_bytes());
                         }
-                        self.block_menu = None;
-                    }
+                    });
                 });
             });
-        // Click outside any chip closes the menu.
-        let clicked = ctx.input(|i| i.pointer.any_click());
-        if clicked {
-            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                let inside = self.frame_chips.iter().any(|(_, chip)| chip.contains(p));
-                if !inside {
-                    self.block_menu = None;
-                }
-            }
-        }
     }
 
     fn ssh_ui(&mut self, ctx: &egui::Context) {
@@ -760,18 +834,8 @@ impl GtermApp {
         let response = ui.interact(rect, Id::unique("gterm-canvas"), Sense::CLICK | Sense::DRAG);
 
         if response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let hit = self
-                    .frame_chips
-                    .iter()
-                    .find(|(_, chip)| chip.contains(pos))
-                    .map(|(id, _)| *id);
-                if let Some(id) = hit {
-                    self.block_menu = Some((id, pos));
-                    return;
-                }
-            }
-            self.block_menu = None;
+            // Plain click: clear selection, keep focus in the terminal.
+            self.selection = None;
         }
 
         if response.drag_started() {
@@ -878,13 +942,6 @@ fn invert(c: Color32) -> Color32 {
     Color32::from_rgb(255 - c.r(), 255 - c.g(), 255 - c.b())
 }
 
-fn abs_to_y(abs: u64, first: u64, top_y: f32, line_h: f32) -> f32 {
-    if abs < first {
-        return top_y;
-    }
-    top_y + (abs - first) as f32 * line_h
-}
-
 fn y_to_abs(y: f32, rect: Rect, first: u64, line_h: f32) -> u64 {
     first + (((y - rect.min.y) / line_h.max(0.001)) as u64)
 }
@@ -899,5 +956,17 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out
     } else {
         String::new()
+    }
+}
+
+/// Compact wall-clock duration for the block chip.
+fn format_duration(d: std::time::Duration) -> String {
+    let ms = d.as_millis() as u64;
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}:{:02}", ms / 60_000, (ms % 60_000) / 1000)
     }
 }
