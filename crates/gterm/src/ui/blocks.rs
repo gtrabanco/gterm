@@ -459,6 +459,9 @@ pub fn format_duration(d: std::time::Duration) -> String {
     let ms = d.as_millis() as u64;
     if ms < 1000 {
         format!("{ms}ms")
+    } else if ms < 10_000 {
+        // Warp-style precision: (3.277s)
+        format!("{}.{:03}s", ms / 1000, ms % 1000)
     } else if ms < 60_000 {
         format!("{:.1}s", ms as f64 / 1000.0)
     } else {

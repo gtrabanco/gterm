@@ -76,17 +76,25 @@ pub fn draw_input(
         SessionKind::Ssh => ze,
     };
     if prefix_abs >= first {
-        let (glyph, color) = match session.kind {
-            SessionKind::Local => ("❯", theme.accent),
-            SessionKind::Ssh => ("$", theme.faint),
-        };
-        painter.text(
-            Pos2::new(rect.left() + PAD_H, row_y(prefix_abs)),
-            Align2::LEFT_TOP,
-            glyph,
-            FontId::monospace(font_size),
-            color,
-        );
+        match session.kind {
+            SessionKind::Local => {
+                // Vector chevron: renders identically on every platform.
+                let box_r = Rect::from_min_size(
+                    Pos2::new(rect.left() + PAD_H, row_y(prefix_abs)),
+                    Vec2::new(m.width * 2.0, m.height),
+                );
+                super::icons::chevron(painter, box_r, theme.accent, false);
+            }
+            SessionKind::Ssh => {
+                painter.text(
+                    Pos2::new(rect.left() + PAD_H, row_y(prefix_abs)),
+                    Align2::LEFT_TOP,
+                    "$",
+                    FontId::monospace(font_size),
+                    theme.faint,
+                );
+            }
+        }
     }
 
     // Grid rows of the zone (local tabs). SSH renders its own buffer below.
@@ -95,12 +103,11 @@ pub fn draw_input(
         while abs <= ze {
             if let Some(line) = grid.line(abs) {
                 let y = row_y(abs);
-                for (start_col, end_col, text, style) in super::blocks::styled_runs(line, 10_000) {
+                for (start_col, _end_col, text, style) in super::blocks::styled_runs(line, 10_000) {
                     if text.trim().is_empty() {
                         continue;
                     }
                     let x = text_x + start_col as f32 * m.width;
-                    let w = (end_col - start_col) as f32 * m.width;
                     let fg = theme.resolve(style.fg);
                     let fg = if style.inverse { invert(fg) } else { fg };
                     let font = FontId::monospace(font_size);
@@ -108,7 +115,6 @@ pub fn draw_input(
                         painter.text(Pos2::new(x + 0.35, y), Align2::LEFT_TOP, &text, font.clone(), fg);
                     }
                     painter.text(Pos2::new(x, y), Align2::LEFT_TOP, &text, font, fg);
-                    let _ = w;
                 }
             }
             abs += 1;

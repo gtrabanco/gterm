@@ -431,6 +431,16 @@ impl GtermApp {
 // ---- central area ----
 
 impl GtermApp {
+    fn block_layout_metrics(&self) -> LayoutMetrics {
+        LayoutMetrics {
+            line_h: self.metrics.height,
+            card_gap: 10.0,
+            card_head: if self.config.block_headers { 22.0 } else { 0.0 },
+            card_pad_v: 7.0,
+            card_pad_h: 12.0,
+        }
+    }
+
     fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.toasts.prune();
         let central = ui.max_rect();
@@ -478,7 +488,7 @@ impl GtermApp {
 
     fn grid_geometry(&self, central: Rect, alt: bool) -> (u16, u16) {
         let m = self.metrics;
-        let lm = block_layout_metrics(&self.metrics);
+        let lm = self.block_layout_metrics();
         let (w, h) = if alt {
             (central.width() - 12.0, central.height())
         } else {
@@ -565,7 +575,7 @@ impl GtermApp {
     ) {
         let m = self.metrics;
         let theme = self.theme.clone();
-        let lm = block_layout_metrics(&self.metrics);
+        let lm = self.block_layout_metrics();
         let font_size = self.config.font_size;
         let anim = ctx.input(|i| i.time);
 
@@ -843,7 +853,7 @@ impl GtermApp {
     ) {
         let Some(session) = self.sessions.get(self.active) else { return };
         let m = self.metrics;
-        let lm = block_layout_metrics(&self.metrics);
+        let lm = self.block_layout_metrics();
         let first_screen = session
             .term
             .grid()
@@ -915,7 +925,7 @@ impl GtermApp {
     /// the content bottom, so content y at viewport top is total_h - H - s.
     fn scroll_to_block(&mut self, id: u64, bottom_edge: bool, viewport_h: f32) {
         let Some(session) = self.sessions.get(self.active) else { return };
-        let lm = block_layout_metrics(&self.metrics);
+        let lm = self.block_layout_metrics();
         let layout = session.layout(lm);
         let Some(seg) = layout.segments().iter().find(|s| s.id == id) else { return };
         let y = if bottom_edge { seg.bottom } else { seg.top };
@@ -1059,7 +1069,7 @@ impl GtermApp {
                     .find(|h| h.block_id == id)
                     .cloned();
                 let Some(hit) = hit else { return };
-                let lm = block_layout_metrics(&self.metrics);
+                let lm = self.block_layout_metrics();
                 let layout = session.layout(lm);
                 if let Some(y) = layout.y_of_line(hit.line_abs) {
                     let viewport_h = self.blocks_viewport_h();
@@ -1873,16 +1883,6 @@ fn alt_byte(key: Key) -> Option<u8> {
         Key::Num8 => Some(b'8'),
         Key::Num9 => Some(b'9'),
         _ => None,
-    }
-}
-
-fn block_layout_metrics(m: &GlyphMetrics) -> LayoutMetrics {
-    LayoutMetrics {
-        line_h: m.height,
-        card_gap: 10.0,
-        card_head: 22.0,
-        card_pad_v: 7.0,
-        card_pad_h: 12.0,
     }
 }
 
