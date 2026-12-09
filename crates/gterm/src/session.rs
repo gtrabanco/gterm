@@ -78,7 +78,13 @@ impl Session {
         rows: u16,
         user_at_host: &str,
     ) -> Result<Self, String> {
-        let (pty, pipe) = PtySession::spawn(&config.shell, cols, rows, config.scrollback)?;
+        let (pty, pipe) = PtySession::spawn(
+            &config.shell,
+            cols,
+            rows,
+            config.scrollback,
+            config.blank_prompt,
+        )?;
         Ok(Self::build(
             id,
             SessionKind::Local,
@@ -441,13 +447,17 @@ impl Session {
                     .unwrap_or_else(|| g.first_abs());
                 let start = prompt.min(tail).max(g.first_abs());
                 let mut last_nonblank = prompt.max(start);
+                // The card shows at most ZONE_MAX rows, so scanning further
+                // back than that cannot change what we render.
                 let mut a = g.last_abs();
-                while a > start {
+                let mut steps = 0;
+                while a > start && steps < 16 {
                     if g.line(a).is_some_and(|l| !l.text().trim().is_empty()) {
                         last_nonblank = a;
                         break;
                     }
                     a -= 1;
+                    steps += 1;
                 }
                 Some((start, last_nonblank))
             }

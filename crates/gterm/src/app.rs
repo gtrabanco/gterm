@@ -122,6 +122,15 @@ impl GtermApp {
             frame_no: 0,
         };
         app.open_local_tab();
+        if debug_enabled() {
+            eprintln!(
+                "[gterm] starting: shell={} user_at_host={} blank_prompt={} scrollback={}",
+                app.config.shell,
+                app.user_at_host,
+                app.config.blank_prompt,
+                app.config.scrollback
+            );
+        }
         app
     }
 
@@ -268,12 +277,31 @@ impl GtermApp {
 
 impl eframe::App for GtermApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let t0 = std::time::Instant::now();
         let changed = self.drain();
         if changed {
             ctx.request_repaint();
         }
-        // Cursor blink, spinners and toast fades keep the UI alive.
-        ctx.request_repaint_after(Duration::from_millis(90));
+        if debug_enabled() {
+            let dt = t0.elapsed();
+            if dt > Duration::from_millis(250) {
+                eprintln!(
+                    "[gterm] SLOW drain {:?} (queue {:?})",
+                    dt,
+                    self.sessions.iter().map(|s| s.pipe_queued()).collect::<Vec<_>>()
+                );
+            }
+        }
+        // Adaptive heartbeat: an idle terminal needs no more than a few
+        // frames per second (cursor blink); active output / running blocks
+        // / toasts want the fast cadence.
+        let busy = !self.toasts.is_empty()
+            || self.find.open
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.tracker.open_block_id().is_some() || s.pipe_queued() > 0);
+        ctx.request_repaint_after(Duration::from_millis(if busy { 90 } else { 250 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -313,21 +341,28 @@ impl eframe::App for GtermApp {
 
         if debug_enabled() {
             self.frame_no += 1;
-            if self.frame_no % 120 == 0 {
+            if self.frame_no == 1 || self.frame_no % 60 == 0 {
                 let queues: Vec<usize> =
                     self.sessions.iter().map(|s| s.pipe_queued()).collect();
+                let blocks: Vec<usize> = self
+                    .sessions
+                    .iter()
+                    .map(|s| s.tracker.blocks().len())
+                    .collect();
                 eprintln!(
-                    "[gterm] frame {} took {:?}, pipe queues {:?}",
+                    "[gterm] frame {} took {:?}; pipe queues {:?}; blocks {:?}",
                     self.frame_no,
                     t0.elapsed(),
-                    queues
+                    queues,
+                    blocks
                 );
             }
         }
     }
 }
 
-/// GTERM_DEBUG=1 prints frame timing + PTY queue depth every ~120 frames.
+/// GTERM_DEBUG=1 prints startup, per-60-frame timing, PTY queue depths and
+/// slow (>250ms) drains to stderr. Redirect with `2>gterm.log`.
 fn debug_enabled() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("GTERM_DEBUG").is_some())

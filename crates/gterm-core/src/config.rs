@@ -12,6 +12,10 @@ pub struct Config {
     pub shell: String,
     /// Block chrome visibility (command header inside each block).
     pub block_headers: bool,
+    /// Blank the shell prompt so gterm's input box owns the visuals.
+    /// Off by default: prompt frameworks (powerlevel10k, starship, ...)
+    /// can fight a forced blank prompt and spin redrawing.
+    pub blank_prompt: bool,
 }
 
 impl Default for Config {
@@ -23,6 +27,7 @@ impl Default for Config {
             scrollback: 10_000,
             shell: "zsh".to_string(),
             block_headers: true,
+            blank_prompt: false,
         }
     }
 }
@@ -36,6 +41,7 @@ struct ConfigFile {
     scrollback: Option<usize>,
     shell: Option<String>,
     block_headers: Option<bool>,
+    blank_prompt: Option<bool>,
 }
 
 impl Config {
@@ -65,6 +71,9 @@ impl Config {
         }
         if let Some(v) = file.block_headers {
             cfg.block_headers = v;
+        }
+        if let Some(v) = file.blank_prompt {
+            cfg.blank_prompt = v;
         }
         Ok(cfg)
     }

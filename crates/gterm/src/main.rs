@@ -1,9 +1,5 @@
+use gterm_app::app::GtermApp;
 use gterm_core::Config;
-
-mod app;
-mod session;
-mod theme;
-mod ui;
 
 fn config_path() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("gterm").join("config.toml"))
@@ -33,7 +29,7 @@ fn main() {
     eframe::run_native(
         "gterm",
         options,
-        Box::new(move |cc| Ok(Box::new(app::GtermApp::new(cc, config)))),
+        Box::new(move |cc| Ok(Box::new(GtermApp::new(cc, config)))),
     )
     .expect("eframe");
 }

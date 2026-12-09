@@ -287,18 +287,26 @@ fn draw_row(
 ) {
     let Some(line) = line else { return };
 
-    // Find highlights behind the text.
+    // Find highlights behind the text. Byte offsets from String::find are
+    // mapped through char indices so multi-byte queries (accents, emoji)
+    // can neither panic on non-boundary slicing nor misplace the wash.
     if let Some(q) = find_query {
         if !q.is_empty() {
             let (text, cols) = text_with_cols(line);
             let lower = text.to_lowercase();
             let ql = q.to_lowercase();
+            let mut byte2char = vec![0usize; lower.len() + 1];
+            for (ci, (bi, _)) in lower.char_indices().enumerate() {
+                byte2char[bi] = ci;
+            }
+            byte2char[lower.len()] = lower.chars().count();
             let mut from = 0usize;
             while let Some(pos) = lower[from..].find(&ql) {
-                let start = from + pos;
-                let end = start + ql.chars().count().max(1);
-                let x0 = row.left() + char_col(&cols, start) as f32 * m.width;
-                let w = (end - start) as f32 * m.width;
+                let start_b = from + pos;
+                let end_b = start_b + ql.len();
+                let (start_c, end_c) = (byte2char[start_b], byte2char[end_b]);
+                let x0 = row.left() + char_col(&cols, start_c) as f32 * m.width;
+                let w = (end_c - start_c) as f32 * m.width;
                 painter.add(Shape::rect_filled(
                     Rect::from_min_size(
                         Pos2::new(x0, row.top() + 1.0),
@@ -307,7 +315,7 @@ fn draw_row(
                     CornerRadius::same(2),
                     theme.accent_soft,
                 ));
-                from = end;
+                from = end_b;
             }
         }
     }

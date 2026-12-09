@@ -59,15 +59,41 @@ apps (vim, htop, less) take over the main area as a full-bleed raw grid and
 hand it back when they exit; mouse tracking (SGR) and bracketed paste are
 passed through, so fzf inline and vim behave.
 
+## Troubleshooting
+
+If gterm ever heats up or eats RAM, run it with diagnostics and share the
+log — it prints startup info, per-60-frame timings, PTY queue depths and
+slow drains:
+
+```sh
+cargo build --release -p gterm
+GTERM_DEBUG=1 ./target/release/gterm 2>gterm.log
+```
+
+The same pipeline can be driven headlessly (no window) to isolate shell vs
+GUI load — `drain_max` should stay in the low milliseconds and `queue`
+under the 8 MB cap even while flooding:
+
+```sh
+cargo run --release -p gterm --example headless -- 10          # idle shell
+cargo run --release -p gterm --example headless -- 10 /bin/bash # pick a shell
+GTERM_HEADLESS_FLOOD=1 cargo run --release -p gterm --example headless -- 10 /bin/bash
+```
+
 ## The input box
 
-The bottom card is gterm's own rendering of the live prompt zone: the zsh
-integration prints an **empty prompt** (`PS1=''`) and reports metadata via
-OSC 133, so the app owns all prompt visuals while zle keeps doing what it is
-best at — history (↑/↓), tab completion, multiline editing. Ghost
+The bottom card is gterm's own rendering of the live prompt zone. **Your
+shell prompt is left untouched by default**: zle keeps doing what it is
+best at — history (↑/↓), tab completion, multiline editing — and the card
+renders whatever the shell echoed (your prompt glyph included). Ghost
 autosuggestions are drawn from your executed-command history; press → at
 the end of the line to accept. On SSH tabs (exec channels take whole
 commands) the app owns a small line editor with history navigation instead.
+
+For the pure Warp look (`❯` chevron, no shell prompt inside the card) opt
+in with `blank_prompt = true` in the config. **Default is off** because
+prompt frameworks (powerlevel10k, starship, ...) can fight a forced blank
+prompt and spin redrawing.
 
 ## Keyboard
 
@@ -103,6 +129,7 @@ theme = "dark"
 scrollback = 10000
 shell = "zsh"
 block_headers = true
+blank_prompt = false
 ```
 
 ## Architecture

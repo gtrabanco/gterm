@@ -184,6 +184,7 @@ impl PtySession {
         cols: u16,
         rows: u16,
         _scrollback: usize,
+        blank_prompt: bool,
     ) -> Result<(Self, PtyPipe), String> {
         let pipe = PtyPipe::new(PIPE_CAP);
         let pty_system = native_pty_system();
@@ -212,6 +213,10 @@ impl PtySession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
+        if blank_prompt {
+            // Opt-in Warp-style blank prompt (config blank_prompt = true).
+            cmd.env("GTERM_BLANK_PROMPT", "1");
+        }
 
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
@@ -301,6 +306,8 @@ mod tests {
         assert!(integration.contains("133;D"));
         assert!(integration.contains("precmd __gterm_command_done"));
         assert!(integration.contains("cwd="));
+        // Prompt blanking is opt-in: frameworks must not be fought by default.
+        assert!(integration.contains("GTERM_BLANK_PROMPT"));
     }
 
     #[test]
@@ -395,7 +402,7 @@ mod live_tests {
     fn spawns_shell_and_reads_output() {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
         let (mut session, pipe) =
-            PtySession::spawn(&shell, 80, 24, 1000).expect("spawn shell");
+            PtySession::spawn(&shell, 80, 24, 1000, false).expect("spawn shell");
         // Write a command and give the shell time to echo it.
         std::thread::sleep(std::time::Duration::from_millis(500));
         let _ = session.write(b"echo GTERM_OK\r");
@@ -425,7 +432,7 @@ mod flood_tests {
     #[test]
     #[ignore = "requires a shell on PATH"]
     fn backpressure_bounds_queued_bytes_under_flood() {
-        let (mut session, pipe) = PtySession::spawn("/bin/bash", 80, 24, 1000).expect("spawn");
+        let (mut session, pipe) = PtySession::spawn("/bin/bash", 80, 24, 1000, false).expect("spawn");
         std::thread::sleep(Duration::from_millis(400));
         // Flood: 8 MB of output with no consumer draining.
         let _ = session.write(b"head -c 8388608 /dev/zero | tr '\\0' 'x'\r");

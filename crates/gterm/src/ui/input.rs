@@ -78,12 +78,20 @@ pub fn draw_input(
     if prefix_abs >= first {
         match session.kind {
             SessionKind::Local => {
-                // Vector chevron: renders identically on every platform.
-                let box_r = Rect::from_min_size(
-                    Pos2::new(rect.left() + PAD_H, row_y(prefix_abs)),
-                    Vec2::new(m.width * 2.0, m.height),
-                );
-                super::icons::chevron(painter, box_r, theme.accent, false);
+                // Vector chevron only when the prompt row is actually blank
+                // (opt-in blank_prompt). With a real shell prompt echoed
+                // there, doubling a chevron on top of it would look wrong.
+                let prompt_blank = grid
+                    .line(prefix_abs)
+                    .map(|l| l.text().trim().is_empty())
+                    .unwrap_or(true);
+                if prompt_blank {
+                    let box_r = Rect::from_min_size(
+                        Pos2::new(rect.left() + PAD_H, row_y(prefix_abs)),
+                        Vec2::new(m.width * 2.0, m.height),
+                    );
+                    super::icons::chevron(painter, box_r, theme.accent, false);
+                }
             }
             SessionKind::Ssh => {
                 painter.text(

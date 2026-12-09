@@ -4,20 +4,17 @@
 # lifecycle sequences so gterm can group each command into a block, and
 # reports cwd + git state as prompt metadata (OSC 133;A;cwd=...;git=...).
 #
-# The prompt itself is blank: gterm renders its own Warp-style input box
-# from the idle prompt zone (133;A .. command start), so nothing is echoed
-# twice. zle keeps owning editing, history and completion.
+# The user's prompt is left alone by default: prompt frameworks
+# (powerlevel10k, starship, ...) can fight a forced blank prompt and spin
+# redrawing. Opt in via config (blank_prompt = true -> GTERM_BLANK_PROMPT=1)
+# to get the pure Warp-style input box when your prompt setup cooperates.
+# zle keeps owning editing, history and completion either way.
 
 # Guard against double-sourcing.
 if [[ -n "$GTERM_INTEGRATION_LOADED" ]]; then
   return 0
 fi
 GTERM_INTEGRATION_LOADED=1
-
-# The app owns prompt visuals; keep the grid clean so the input zone only
-# holds what the user typed.
-PS1=''
-PS2=''
 
 # Strip bytes that would break the OSC payload.
 __gterm_sanitize() {
@@ -48,11 +45,13 @@ __gterm_prompt_start() {
     fi
   fi
   printf '\e]133;A;%s\e\\' "$meta"
-  # Re-assert blank prompts every prompt cycle: user frameworks that set
-  # PS1 in their own precmd hooks run before ours, so this wins last.
-  PS1=''
-  PS2=''
-  RPS1=''
+  # Optional blank prompt (GTERM_BLANK_PROMPT=1): runs last so it wins over
+  # user frameworks that set PS1 in their own precmd hooks. Off by default.
+  if [[ "$GTERM_BLANK_PROMPT" = "1" ]]; then
+    PS1=''
+    PS2=''
+    RPS1=''
+  fi
 }
 
 # 133;B + 133;C — the user's command starts executing; output begins
