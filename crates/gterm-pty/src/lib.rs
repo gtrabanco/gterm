@@ -55,6 +55,11 @@ impl PtyPipe {
         self.inner.queued.load(Ordering::SeqCst)
     }
 
+    /// Whether [`Self::close`] was called (reader loops check this).
+    pub fn closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
     /// Pop one chunk. `None` when the queue is empty; never blocks.
     pub fn recv(&self) -> Option<Vec<u8>> {
         let popped = {
@@ -110,11 +115,58 @@ impl PtyPipe {
         self.inner.space.notify_all();
     }
 
+    /// Non-blocking variant for input to the shell (keystrokes, terminal
+    /// answers): when the queue is full, the OLDEST bytes are evicted so
+    /// the newest survive. A stuck shell must never freeze the UI thread —
+    /// losing a stale keystroke is far better than a spinning beachball.
+    fn push_evict_oldest(&self, chunk: Vec<u8>) -> bool {
+        if self.inner.closed.load(Ordering::SeqCst) || chunk.is_empty() {
+            return false;
+        }
+        let mut q = match self.inner.queue.lock() {
+            Ok(q) => q,
+            Err(_) => return false,
+        };
+        // Evict oldest chunks (and trim a chunk's head if needed) until the
+        // incoming chunk fits under the cap.
+        let mut bytes = chunk;
+        while self.inner.queued.load(Ordering::SeqCst) + bytes.len() > self.inner.cap {
+            match q.pop_front() {
+                Some(old) => {
+                    self.inner.queued.fetch_sub(old.len(), Ordering::SeqCst);
+                }
+                None => {
+                    // Single chunk larger than the cap: keep its tail.
+                    let drop = bytes.len() + self.inner.queued.load(Ordering::SeqCst)
+                        - self.inner.cap;
+                    let drop = drop.min(bytes.len());
+                    bytes.drain(..drop);
+                }
+            }
+        }
+        self.inner.queued.fetch_add(bytes.len(), Ordering::SeqCst);
+        q.push_back(bytes);
+        true
+    }
+
     #[doc(hidden)]
     pub fn push_for_test(&self, chunk: Vec<u8>) -> bool {
         self.push(chunk)
     }
+
+    #[doc(hidden)]
+    pub fn push_evict_for_test(&self, chunk: Vec<u8>) -> bool {
+        self.push_evict_oldest(chunk)
+    }
+
+    #[doc(hidden)]
+    pub fn push_blocking_for_test(&self, chunk: Vec<u8>) -> bool {
+        self.push(chunk)
+    }
 }
+
+/// Cap for the shell-input pipe (writer thread side).
+const WRITER_PIPE_CAP: usize = 256 * 1024;
 
 /// Files for the ZDOTDIR shim. `orig_zdotdir` is the user's real ZDOTDIR
 /// (or $HOME when unset); the shim sources it and then layers the gterm
@@ -160,21 +212,22 @@ pub fn write_shim(dir: &PathBuf, orig_zdotdir: &str) -> std::io::Result<PathBuf>
 }
 
 /// A running local shell session. Owns the PTY master; the reader thread
-/// streams output chunks into a bounded `PtyPipe` (invariant #4: no I/O on
-/// the UI thread, and no unbounded buffering). Writes are cheap
-/// mutex-guarded calls, safe from the UI thread.
+/// streams output into a bounded `PtyPipe` and a dedicated writer thread
+/// drains the input pipe, so the UI thread never blocks on PTY I/O (the
+/// beachball bug: `write_all` blocks while a shell stalls reading).
 pub struct PtySession {
     pty: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    in_pipe: PtyPipe,
     child: Box<dyn Child + Send + Sync>,
-    pipe: PtyPipe,
+    out_pipe: PtyPipe,
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        // Wake the reader in case it is blocked on a full pipe; dropping
-        // the master (field drop order) also HUPs the child.
-        self.pipe.close();
+        // Wake any thread blocked on either pipe; dropping the master
+        // (field drop order) also HUPs the child.
+        self.in_pipe.close();
+        self.out_pipe.close();
     }
 }
 
@@ -247,23 +300,48 @@ impl PtySession {
             }
         });
 
+        // Dedicated writer thread: the UI only pushes into a bounded pipe
+        // (evicting the oldest bytes when full); blocking `write_all` calls
+        // happen HERE, never on the UI thread.
+        let in_pipe = PtyPipe::new(WRITER_PIPE_CAP);
+        let writer_pipe = in_pipe.clone();
+        thread::spawn(move || {
+            let mut writer = writer;
+            loop {
+                match writer_pipe.recv() {
+                    Some(chunk) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if writer.write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        if writer_pipe.closed() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        });
+
         Ok((
             Self {
                 pty: pair.master,
-                writer: Arc::new(Mutex::new(writer)),
                 child,
-                pipe: pipe.clone(),
+                out_pipe: pipe.clone(),
+                in_pipe: in_pipe.clone(),
             },
             pipe,
         ))
     }
 
-    pub fn write(&self, data: &[u8]) -> Result<(), String> {
-        self.writer
-            .lock()
-            .map_err(|_| "writer poisoned".to_string())?
-            .write_all(data)
-            .map_err(|e| e.to_string())
+    /// Bytes to the shell, via the writer thread. Never blocks: when the
+    /// shell stalls, the oldest queued input is dropped instead.
+    pub fn write(&self, data: &[u8]) {
+        let _ = self.in_pipe.push_evict_oldest(data.to_vec());
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -424,6 +502,61 @@ mod live_tests {
 }
 
 #[cfg(test)]
+mod chatty_shell_tests {
+    use super::*;
+
+    /// Reproduces the user-freeze shape: a framework-style shell that asks
+    /// DA1 (\e[c) at startup. Our answer echoes back through the tty; the
+    /// parser must NOT answer the echo (that was an infinite loop that
+    /// froze the UI thread in write_all). Asserts bounded queues and a
+    /// bounded number of forwarded answers.
+    #[test]
+    #[ignore = "requires a shell on PATH"]
+    fn chatty_da1_shell_does_not_loop() {
+        let script = std::env::temp_dir().join(format!("gterm-chatty-{}.sh", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/bash\n\
+             printf '\\e[?2004h\\e]133;A;cwd=/tmp;git=main:1\\e\\\\\\n'\n\
+             printf '\\e[c'                      # DA1 query -> we answer once\n\
+             printf '\\e[6n'                     # DSR query -> we answer once\n\
+             for i in $(seq 1 40); do printf '\\e[1;32mp10k-prompt %d\\e[0m\\r\\n' \"$i\"; sleep 0.05; done\n\
+             printf '\\e]133;D;0\\e\\\\\\n'\n\
+             sleep 3\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        let (mut session, pipe) =
+            PtySession::spawn(script.to_str().unwrap(), 80, 24, 1000, false).expect("spawn");
+        std::thread::sleep(Duration::from_millis(300));
+        let mut drained = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            while let Some(c) = pipe.recv() {
+                drained += c.len();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(drained > 100, "expected the fake shell output, got {drained}");
+        // The loop bug would fill this to the 8MB cap with echo/answers.
+        assert!(
+            session.out_pipe.queued() < 1_000_000,
+            "out queue blew up: {}",
+            session.out_pipe.queued()
+        );
+        // And the answers we sent must not have flooded the shell input.
+        assert!(
+            session.in_pipe.queued() < WRITER_PIPE_CAP,
+            "in queue blew up: {}",
+            session.in_pipe.queued()
+        );
+        session.kill();
+        let _ = std::fs::remove_file(&script);
+    }
+}
+
+#[cfg(test)]
 mod flood_tests {
     use super::*;
 
@@ -456,5 +589,37 @@ mod flood_tests {
         }
         assert!(total > 6_000_000, "only drained {total} of 8MB");
         session.kill();
+    }
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::*;
+
+    #[test]
+    fn push_evict_oldest_keeps_newest_under_cap() {
+        let p = PtyPipe::new(8);
+        assert!(p.push_evict_for_test(b"oldold".to_vec()));
+        assert!(p.push_evict_for_test(b"newdata".to_vec())); // over cap: "old" evicted
+        assert_eq!(p.queued(), 7, "only the newest chunk survives");
+        assert_eq!(p.recv().as_deref(), Some(b"newdata".as_slice()));
+        assert_eq!(p.recv(), None);
+    }
+
+    #[test]
+    fn push_evict_never_blocks_and_never_exceeds_cap() {
+        let p = PtyPipe::new(16);
+        for i in 0..100 {
+            assert!(p.push_evict_for_test(vec![b'a' + i as u8; 10]));
+            assert!(p.queued() <= 16);
+        }
+    }
+
+    #[test]
+    fn chunk_larger_than_cap_keeps_tail() {
+        let p = PtyPipe::new(4);
+        assert!(p.push_evict_for_test(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(p.queued(), 4);
+        assert_eq!(p.recv().as_deref(), Some([5u8, 6, 7, 8].as_slice()));
     }
 }

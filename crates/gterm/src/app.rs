@@ -341,7 +341,13 @@ impl eframe::App for GtermApp {
 
         if debug_enabled() {
             self.frame_no += 1;
-            if self.frame_no == 1 || self.frame_no % 60 == 0 {
+            let dt = t0.elapsed();
+            // Startup frames, sampled frames, and ANY slow frame get logged:
+            // a freeze between samples must leave a trace.
+            let sampled = self.frame_no == 1
+                || self.frame_no <= 10
+                || self.frame_no % 60 == 0;
+            if sampled || dt > Duration::from_millis(100) {
                 let queues: Vec<usize> =
                     self.sessions.iter().map(|s| s.pipe_queued()).collect();
                 let blocks: Vec<usize> = self
@@ -350,19 +356,21 @@ impl eframe::App for GtermApp {
                     .map(|s| s.tracker.blocks().len())
                     .collect();
                 eprintln!(
-                    "[gterm] frame {} took {:?}; pipe queues {:?}; blocks {:?}",
+                    "[gterm] frame {} took {:.2?}ms; queues {:?}; blocks {:?}{}",
                     self.frame_no,
-                    t0.elapsed(),
+                    dt.as_secs_f64() * 1000.0,
                     queues,
-                    blocks
+                    blocks,
+                    if dt > Duration::from_millis(100) { " SLOW" } else { "" }
                 );
             }
         }
     }
 }
 
-/// GTERM_DEBUG=1 prints startup, per-60-frame timing, PTY queue depths and
-/// slow (>250ms) drains to stderr. Redirect with `2>gterm.log`.
+/// GTERM_DEBUG=1 prints startup, the first 10 frames, every 60th frame, any
+/// slow (>100ms) frame, and slow (>250ms) drains to stderr. Redirect with
+/// `2>gterm.log`.
 fn debug_enabled() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("GTERM_DEBUG").is_some())

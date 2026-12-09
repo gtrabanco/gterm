@@ -255,10 +255,13 @@ impl Perform for Term {
                 }
             }
             'c' => {
-                // Primary device attributes (DA1): vim/tmux query this at
-                // startup and stall without an answer. A minimal VT102-class
-                // reply keeps them moving.
-                self.responses.push(PtyResponse(b"\x1b[?6c".to_vec()));
+                // Primary device attributes (DA1). Answer ONLY the query
+                // form (`\e[c`, no intermediates): `\e[?6c` is the RESPONSE
+                // echoed back through the tty — answering it again would
+                // feed an infinite echo/response loop that freezes the UI.
+                if intermediates.is_empty() {
+                    self.responses.push(PtyResponse(b"\x1b[?6c".to_vec()));
+                }
             }
             'h' | 'l' => {
                 let set = action == 'h';

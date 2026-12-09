@@ -19,6 +19,9 @@ use gterm_ssh::{SshClient, SshEvent, SshOp};
 const DRAIN_BUDGET_BYTES: usize = 1024 * 1024;
 /// Terminal answers (DSR/DA) forwarded to the PTY per drain call.
 const MAX_PTY_RESPONSES_PER_DRAIN: usize = 64;
+/// Time cap for one drain call: a pathological byte stream cannot hold the
+/// UI thread beyond this, whatever the byte budget says.
+const DRAIN_TIME_BUDGET: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
@@ -201,6 +204,7 @@ impl Session {
         let mut history = Vec::new();
         match self.kind {
             SessionKind::Local => {
+                let started = Instant::now();
                 let mut budget: usize = DRAIN_BUDGET_BYTES;
                 let mut forwarded = 0usize;
                 loop {
@@ -222,7 +226,7 @@ impl Session {
                             forwarded += 1;
                         }
                     }
-                    if budget == 0 {
+                    if budget == 0 || started.elapsed() > DRAIN_TIME_BUDGET {
                         break;
                     }
                 }

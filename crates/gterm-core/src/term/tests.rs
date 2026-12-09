@@ -292,4 +292,21 @@ fn primary_device_attributes_get_a_response() {
     let mut t = Term::new(20, 5, 100);
     feed(&mut t, "\x1b[c");
     assert_eq!(t.take_responses(), vec![PtyResponse(b"\x1b[?6c".to_vec())]);
+    // `[0c` is the explicit same query.
+    feed(&mut t, "\x1b[0c");
+    assert_eq!(t.take_responses(), vec![PtyResponse(b"\x1b[?6c".to_vec())]);
+}
+
+#[test]
+fn da1_response_echo_does_not_retrigger_the_answer() {
+    // Our own answer (`[?6c`) comes back through tty echo; answering it
+    // again would loop forever (the freeze the user saw).
+    let mut t = Term::new(20, 5, 100);
+    feed(&mut t, "\x1b[c");          // a program asks
+    assert_eq!(t.take_responses().len(), 1);
+    feed(&mut t, "\x1b[?6c");        // our answer echoes back
+    assert!(t.take_responses().is_empty(), "echo must not be answered");
+    // Even parameterized response forms stay silent.
+    feed(&mut t, "\x1b[?62;c");
+    assert!(t.take_responses().is_empty());
 }
