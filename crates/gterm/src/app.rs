@@ -350,20 +350,32 @@ impl GtermApp {
         let blocks: Vec<Block> = self.tracker.blocks().to_vec();
         let font_size = self.config.font_size;
 
+        // Spacing so the chrome breathes instead of hugging the text.
+        const PAD_X: f32 = 6.0;
+        const PAD_Y: f32 = 3.0;
+        const CHIP_INSET: f32 = 12.0;
+        const CHIP_DOT: f32 = 7.0;
+        const CHIP_TEXT_GAP: f32 = 10.0;
+        const CHIP_PAD_R: f32 = 14.0;
+
         for block in &blocks {
             let y_top = abs_to_y(block.start_abs, first, rect.min.y, m.height);
-            let y_bottom = abs_to_y(block.end_abs, first, rect.min.y, m.height);
+            let y_bottom = abs_to_y(block.end_abs, first, rect.min.y, m.height) + m.height;
             if y_bottom < rect.min.y || y_top > rect.max.y {
                 continue;
             }
-            let block_rect = Rect::from_min_size(
-                Pos2::new(rect.min.x, y_top),
-                Vec2::new(rect.width(), y_bottom + m.height - y_top),
+            let block_rect = Rect::from_min_max(
+                Pos2::new(rect.min.x + PAD_X, (y_top - PAD_Y).max(rect.min.y)),
+                Pos2::new(rect.max.x - PAD_X, (y_bottom + PAD_Y).min(rect.max.y)),
             );
             let hovered = hover_pos.map(|p| block_rect.contains(p)).unwrap_or(false);
+            if hovered {
+                // Subtle wash so the hovered block reads as one unit.
+                painter.rect_filled(block_rect, 6.0, theme.block_hover_bg);
+            }
             painter.rect_stroke(
                 block_rect,
-                4.0,
+                6.0,
                 Stroke::new(
                     if hovered { 1.5 } else { 1.0 },
                     if hovered {
@@ -375,38 +387,53 @@ impl GtermApp {
                 egui::StrokeKind::Inside,
             );
 
-            let chip_h = 20.0_f32.max(m.height);
-            let chip_w = (block.command.chars().count() as f32 * m.width * 0.6 + 24.0)
-                .clamp(70.0, rect.width() * 0.7);
+            // Header chip: floats above the top border so it never covers
+            // the prompt line inside the block. Clamped to the viewport.
+            let text_w = block.command.chars().count() as f32 * m.width * 0.8;
+            let chip_w = (CHIP_INSET + CHIP_DOT + CHIP_TEXT_GAP + text_w + CHIP_PAD_R)
+                .min(block_rect.width() - 16.0);
+            let chip_h = (m.height + 10.0).max(24.0);
+            let chip_y = if block_rect.min.y - chip_h * 0.5 - 2.0 > rect.min.y + 2.0 {
+                block_rect.min.y - chip_h * 0.5 - 2.0
+            } else {
+                // First visible block: keep the chip on the border line.
+                block_rect.min.y
+            };
             let chip_rect = Rect::from_min_size(
-                Pos2::new(block_rect.min.x + 2.0, block_rect.min.y - chip_h / 2.0),
+                Pos2::new(block_rect.min.x + CHIP_INSET, chip_y),
                 Vec2::new(chip_w, chip_h),
             );
-            painter.rect_filled(chip_rect, 3.0, theme.block_header_bg);
+            painter.rect_filled(chip_rect, chip_h * 0.35, theme.block_header_bg);
             let dot = match block.state {
                 BlockState::Finished => theme.ok,
                 BlockState::Failed => theme.err,
                 _ => theme.block_header_fg,
             };
-            painter.rect_filled(
-                Rect::from_min_size(
-                    chip_rect.min + Vec2::new(5.0, chip_h / 2.0 - 3.0),
-                    Vec2::new(6.0, 6.0),
+            painter.circle_filled(
+                Pos2::new(
+                    chip_rect.min.x + CHIP_INSET + CHIP_DOT * 0.5,
+                    chip_rect.center().y,
                 ),
-                3.0,
+                CHIP_DOT * 0.5,
                 dot,
             );
+            let max_chars = (((chip_w - CHIP_INSET - CHIP_DOT - CHIP_TEXT_GAP - CHIP_PAD_R)
+                / (m.width * 0.8)) as usize)
+                .max(0);
             painter.text(
-                chip_rect.min + Vec2::new(15.0, chip_h / 2.0),
+                Pos2::new(
+                    chip_rect.min.x + CHIP_INSET + CHIP_DOT + CHIP_TEXT_GAP,
+                    chip_rect.center().y,
+                ),
                 Align2::LEFT_CENTER,
-                truncate_chars(&block.command, ((chip_w - 26.0) / (m.width * 0.6)) as usize),
+                truncate_chars(&block.command, max_chars),
                 FontId::monospace(font_size * 0.8),
                 theme.block_header_fg,
             );
             if let Some(git) = &block.git {
-                let badge = format!(" {}{}", git.branch, if git.dirty { "*" } else { "" });
+                let badge = format!("{}{}", git.branch, if git.dirty { " *" } else { "" });
                 painter.text(
-                    Pos2::new(chip_rect.right() + 6.0, chip_rect.center().y),
+                    Pos2::new(chip_rect.right() + 8.0, chip_rect.center().y),
                     Align2::LEFT_CENTER,
                     badge,
                     FontId::monospace(font_size * 0.7),
@@ -688,7 +715,8 @@ impl GtermApp {
     /// Hidden, focused single-line field. Its only job is to hold keyboard
     /// focus so macOS enables the IME (dead keys, accented composition) and
     /// egui emits `Event::Ime(Commit)` for composed text. It is rendered
-    /// outside the viewport so its caret stays invisible; the terminal
+    /// offscreen (`constrain(false)`, or egui clamps it back into view) and
+    /// with a fully transparent caret so nothing is visible; the terminal
     /// consumed the raw events earlier in the frame and whatever lands in
     /// the field is discarded next frame.
     fn render_ime_host(&mut self, _ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -705,7 +733,14 @@ impl GtermApp {
         let out = egui::Area::new(Id::unique("gterm-ime-area"))
             .order(egui::Order::Background)
             .fixed_pos(egui::pos2(-400.0, -400.0))
+            .constrain(false)
             .show(ctx, |ui| {
+                // Belt and braces: even offscreen, nothing of this widget
+                // should ever be paintable.
+                ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
+                ui.visuals_mut().text_cursor.blink = false;
+                ui.visuals_mut().selection.stroke = Stroke::NONE;
+                ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
                 egui::TextEdit::singleline(ime_buffer)
                     .id_salt("gterm-ime-host")
                     .frame(egui::Frame::NONE)
