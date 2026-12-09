@@ -209,3 +209,41 @@ fn prompt_zone_reports_idle_prompt_line() {
     let zone = tracker.prompt_zone().expect("idle prompt zone");
     assert_eq!(zone, term.grid().cursor_abs());
 }
+
+#[test]
+fn zone_opens_after_finish_and_closes_on_command_start() {
+    let (mut tracker, mut term) = run_osc_cycle(&[("echo one", "one", 0)], "");
+    // After D (and before the next A) there is no zone to show.
+    assert!(tracker.prompt_zone().is_none());
+    // The next prompt opens a zone on the line the cursor is on.
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    let zone = tracker.prompt_zone().expect("zone after A");
+    assert_eq!(zone, term.grid().cursor_abs());
+    // Typing more output does not move the zone start.
+    step(&mut term, &mut tracker, b"git sta");
+    assert_eq!(tracker.prompt_zone(), Some(zone));
+    // Command start consumes the zone.
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07git status\x07");
+    assert!(tracker.prompt_zone().is_none());
+    assert!(tracker.open_block_id().is_some());
+}
+
+#[test]
+fn clear_screen_keeps_blocks_and_reopens_zone_at_top() {
+    let mut term = Term::new(80, 10, 1000);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"~ $ clear\r");
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    step(&mut term, &mut tracker, b"\x1b[2J\x1b[H");
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    // The block survived the erase (scrollback intact)...
+    assert_eq!(tracker.blocks().len(), 1);
+    assert_eq!(tracker.blocks()[0].command, "clear");
+    // ...and the new zone sits on the (cleared) top screen row.
+    let zone = tracker.prompt_zone().expect("zone after clear");
+    assert_eq!(zone, term.grid().cursor_abs());
+    assert_eq!(zone, term.grid().total_lines() - term.grid().rows() as u64);
+}

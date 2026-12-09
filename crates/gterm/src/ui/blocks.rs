@@ -145,9 +145,12 @@ pub fn draw_blocks(
                 break;
             }
             if y + metrics.line_h >= area.top() {
+                // Text lives inside the card's horizontal padding, which is
+                // also what the grid column width was sized against.
+                let content_x = card.left() + metrics.card_pad_h;
                 let row_rect = Rect::from_min_max(
-                    Pos2::new(card.left() + 1.0, y),
-                    Pos2::new(card.right() - 1.0, y + metrics.line_h),
+                    Pos2::new(content_x, y),
+                    Pos2::new(card.right() - metrics.card_pad_h, y + metrics.line_h),
                 );
                 // Text selection wash.
                 if let Some((a, b)) = text_selection {

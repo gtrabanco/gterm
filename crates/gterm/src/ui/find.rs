@@ -147,12 +147,12 @@ pub fn draw_dropdown(
         return picks;
     }
     let total_h = 12.0
-        + block_rows as f32 * (head_h * if block_rows > 0 { 1.0 } else { 0.0 } + row_h)
         + if block_rows > 0 { head_h } else { 0.0 }
+        + block_rows as f32 * row_h
+        + if has_files && file_rows > 0 { head_h } else { 0.0 }
         + file_rows as f32 * row_h
-        + if file_rows > 0 { head_h } else { 0.0 }
-        + tab_rows.len() as f32 * row_h
         + if !tab_rows.is_empty() { head_h } else { 0.0 }
+        + tab_rows.len() as f32 * row_h
         + 10.0;
 
     let pos = Pos2::new(search_rect.center().x - width * 0.5, search_rect.bottom() + 6.0);

@@ -295,6 +295,11 @@ impl GtermApp {
             .exact_size(topbar::TOPBAR_H)
             .frame(egui::Frame::NONE.fill(theme.panel))
             .show(ui, |ui| {
+                // Register the drag region first so buttons (registered
+                // later) win hit-testing on top of it.
+                let bar = ui.max_rect();
+                let drag = ui.interact(bar, Id::unique("topbar-drag"), Sense::click_and_drag());
+
                 let mut query = self.find.query.clone();
                 let mut find_focused = false;
                 let hits = topbar::draw_topbar(
@@ -318,16 +323,14 @@ impl GtermApp {
                 }
 
                 // Window dragging on empty bar space; double click maximizes.
-                let bar = hits.drag_region.unwrap_or(Rect::ZERO);
-                let resp = ui.interact(bar, Id::unique("topbar-drag"), Sense::click_and_drag());
-                if resp.dragged() && !self.window_dragging && resp.drag_delta().length() > 3.0 {
+                if drag.dragged() && !self.window_dragging && drag.drag_delta().length() > 3.0 {
                     self.window_dragging = true;
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                if resp.drag_stopped() {
+                if drag.drag_stopped() {
                     self.window_dragging = false;
                 }
-                if resp.double_clicked() {
+                if drag.double_clicked() {
                     let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                 }

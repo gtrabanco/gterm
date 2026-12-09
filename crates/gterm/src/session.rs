@@ -481,7 +481,10 @@ impl Session {
             }
         }
         let cwd = self.cwd.trim_end_matches('/');
-        cwd.rsplit('/').next().unwrap_or(cwd).to_string()
+        cwd.rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("/")
+            .to_string()
     }
 }
 
@@ -492,8 +495,11 @@ fn first_line(s: &str) -> String {
 /// Decode an OSC 7 `file://host/path` URI into a percent-decoded path.
 fn osc7_path(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
-    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or(rest);
-    Some(percent_decode(path))
+    let path = match rest.split_once('/') {
+        Some((_, p)) => format!("/{p}"),
+        None => format!("/{rest}"),
+    };
+    Some(percent_decode(&path))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -520,5 +526,83 @@ fn hex(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Session {
+        let config = Config::default();
+        // No PTY: pure state tests.
+        let (tx, rx) = channel();
+        drop(tx);
+        let mut s = Session::build(
+            7,
+            SessionKind::Local,
+            40,
+            6,
+            config.scrollback,
+            None,
+            Some(rx),
+            None,
+            "me@box".to_string(),
+            "/home/me".to_string(),
+        );
+        s.shell_info = Some("zsh 5.9".to_string());
+        s
+    }
+
+    #[test]
+    fn osc7_uri_decodes_to_path() {
+        assert_eq!(
+            osc7_path("file://macbook/Users/me/My%20Docs"),
+            Some("/Users/me/My Docs".to_string())
+        );
+        assert_eq!(osc7_path("not-a-uri"), None);
+    }
+
+    #[test]
+    fn percent_decode_handles_escapes() {
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("bad%2"), "bad%2");
+    }
+
+    #[test]
+    fn sgr_mouse_report_shape() {
+        let mut s = session();
+        s.term.advance(b"\x1b[?1000h\x1b[?1006h".as_slice());
+        let bytes = s.mouse_report(0, 3, 2, false, 0);
+        assert_eq!(bytes, b"\x1b[<0;4;3M".to_vec());
+        let bytes = s.mouse_report(0, 3, 2, true, 0);
+        assert_eq!(bytes, b"\x1b[<0;4;3m".to_vec());
+    }
+
+    #[test]
+    fn legacy_mouse_report_shape() {
+        let s = session();
+        let bytes = s.mouse_report(0, 3, 2, false, 0);
+        assert_eq!(bytes, vec![0x1b, b'[', b'M', 32, 35, 34]);
+    }
+
+    #[test]
+    fn title_prefers_last_command_then_cwd_tail() {
+        let mut s = session();
+        assert_eq!(s.title(), "me");
+        // Prompt metadata updates the session cwd (as the real loop does).
+        s.advance(b"\x1b]133;A;cwd=/srv\x07".as_slice());
+        assert_eq!(s.title(), "srv", "cwd tail before any block");
+        assert_eq!(s.cwd, "/srv");
+    }
+
+    #[test]
+    fn ssh_char_index_maps_chars_to_bytes() {
+        let mut s = session();
+        s.kind = SessionKind::Ssh;
+        s.ssh_input = "héllo".to_string(); // é is 2 bytes
+        assert_eq!(s.ssh_char_index(0), 0);
+        assert_eq!(s.ssh_char_index(2), 3); // after 'é'
+        assert_eq!(s.ssh_char_index(5), s.ssh_input.len());
     }
 }
