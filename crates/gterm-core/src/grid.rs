@@ -370,6 +370,11 @@ impl Grid {
         }
     }
 
+    /// Absolute index of the oldest line still in the ring.
+    pub fn first_abs(&self) -> u64 {
+        self.first_abs
+    }
+
     /// Absolute index of the line the cursor is on.
     pub fn cursor_abs(&self) -> u64 {
         self.first_abs + (self.scrollback.len() + self.cursor.row) as u64
