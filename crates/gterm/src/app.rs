@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2,
+    Align2, CornerRadius, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2,
     ViewportCommand,
 };
 
@@ -331,7 +331,7 @@ impl eframe::App for GtermApp {
 
         self.handle_keys(&ctx);
         self.overlays_ui(&ctx);
-        self.render_ime_host(ui, &ctx);
+        self.keyboard_anchor();
 
         let title = self
             .sessions
@@ -1709,9 +1709,6 @@ impl GtermApp {
             } else if matches!(key, Key::Escape) && self.find.open {
                 self.find.open = false;
                 self.find.block_scope = None;
-                if let Some(host) = self.ime_host {
-                    ctx.memory_mut(|m| m.request_focus(host));
-                }
                 handled = true;
             } else if cmd && matches!(key, Key::ArrowUp) {
                 if shift {
@@ -1947,46 +1944,16 @@ impl GtermApp {
 // ---- IME host + drops ----
 
 impl GtermApp {
-    /// Hidden, focused single-line field so macOS keeps the IME alive for
-    /// dead keys / accents; the terminal consumed raw events earlier in the
-    /// frame and whatever lands here is discarded next frame.
-    fn render_ime_host(&mut self, _ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.ssh_dialog_open {
-            return;
-        }
-        let search_focused = ctx.memory(|m| {
-            m.has_focus(Id::unique("topbar-search")) || m.has_focus(Id::unique("sidebar-search"))
-        });
-        if search_focused {
-            return;
-        }
+    /// Keyboard anchor. We deliberately do NOT host a focused TextEdit:
+    /// handing focus to an egui text field on macOS routes keyDown through
+    /// AppKit's IME (interpretKeyEvents + set_ime_cursor_area on a widget
+    /// that never moves), which hangs the window while typing. egui delivers
+    /// printable characters as unfiltered `Event::Text` anyway, so plain
+    /// typing works without any IME involvement. Trade-off: composed accents
+    /// via dead keys don't reach the terminal for now.
+    fn keyboard_anchor(&mut self) {
         self.ime_buffer.clear();
-        let ime_buffer = &mut self.ime_buffer;
-        let out = egui::Area::new(Id::unique("gterm-ime-area"))
-            .order(egui::Order::Background)
-            .fixed_pos(egui::pos2(-400.0, -400.0))
-            .constrain(false)
-            .show(ctx, |ui| {
-                ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
-                ui.visuals_mut().text_cursor.blink = false;
-                ui.visuals_mut().selection.stroke = Stroke::NONE;
-                ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
-                egui::TextEdit::singleline(ime_buffer)
-                    .id_salt("gterm-ime-host")
-                    .frame(egui::Frame::NONE)
-                    .desired_width(2.0)
-                    .show(ui)
-            });
-        let host_id = out.inner.response.id;
-        let focused = ctx.memory(|m| m.focused());
-        let refocus = focused.is_none() || focused == Some(host_id);
-        self.ime_host = Some(host_id);
-        if refocus && self.pending_focus.is_none() {
-            ctx.memory_mut(|m| m.request_focus(host_id));
-        }
-        if let Some(id) = self.pending_focus.take() {
-            ctx.memory_mut(|m| m.request_focus(id));
-        }
+        self.ime_host = None;
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {

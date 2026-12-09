@@ -623,3 +623,65 @@ mod evict_tests {
         assert_eq!(p.recv().as_deref(), Some([5u8, 6, 7, 8].as_slice()));
     }
 }
+
+#[cfg(test)]
+mod hang_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Reproduce the app loop headless: spawn shell, type a command, drain
+    /// output like the app does (budgeted recv loop), resize mid-session.
+    #[test]
+    #[ignore = "requires a shell on PATH"]
+    fn type_resize_drain_no_hang() {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+        let (session, rx) = PtySession::spawn(&shell, 80, 24, 1000, false).expect("spawn shell");
+
+        fn drain(rx: &PtyPipe, secs: u64, needle: &str) -> (usize, bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let (mut total, mut got) = (0usize, false);
+            while std::time::Instant::now() < deadline {
+                match rx.recv() {
+                    Some(chunk) => {
+                        total += chunk.len();
+                        if chunk.is_empty() {
+                            break; // EOF
+                        }
+                        if String::from_utf8_lossy(&chunk).contains(needle) {
+                            got = true;
+                            break;
+                        }
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+            (total, got)
+        }
+
+        let (initial, _) = drain(&rx, 2, "__never__");
+        eprintln!("initial bytes: {initial}");
+        session.write(b"echo HANGTEST_OK\r");
+        let (seen, got) = drain(&rx, 3, "HANGTEST_OK");
+        eprintln!("after typing, bytes={seen} got={got}");
+        eprintln!("after typing, bytes={seen} got={got}");
+        assert!(got, "no echo of typed command within 3s");
+        session.resize(120, 40).unwrap();
+        session.write(b"echo AFTER_RESIZE_OK\r");
+        let (_, got) = drain(&rx, 3, "AFTER_RESIZE_OK");
+        assert!(got, "no echo of typed command after resize; wrote and hung?");
+    }
+
+}
+
+#[cfg(test)]
+impl PtyPipe {
+    /// Test helper: drain everything currently queued into one String.
+    #[doc(hidden)]
+    pub fn recv_all_for_test(&self) -> String {
+        let mut out = String::new();
+        while let Some(c) = self.recv() {
+            out.push_str(&String::from_utf8_lossy(&c));
+        }
+        out
+    }
+}
