@@ -59,6 +59,8 @@ pub struct GtermApp {
     /// Mouse button currently held inside the terminal (SGR drag reports).
     mouse_down: Option<u8>,
     window_dragging: bool,
+    /// One-frame grace so the click that opened a menu doesn't close it.
+    menu_opened_this_frame: bool,
     /// egui context handle for actions triggered outside ui().
     ctx_handle: Option<egui::Context>,
     /// Focus request for the next frame (⌘F focusing the search).
@@ -109,6 +111,7 @@ impl GtermApp {
             last_title: String::new(),
             mouse_down: None,
             window_dragging: false,
+            menu_opened_this_frame: false,
             ctx_handle: None,
             pending_focus: None,
             last_blocks_h: 300.0,
@@ -356,6 +359,7 @@ impl GtermApp {
                         self.menu = Some(MenuState::Tools {
                             pos: Pos2::new(r.center().x - 110.0, r.bottom() + 2.0),
                         });
+                        self.menu_opened_this_frame = true;
                     }
                 }
                 if clicked(&hits.download, "download") {
@@ -369,6 +373,7 @@ impl GtermApp {
                         self.menu = Some(MenuState::Avatar {
                             pos: Pos2::new(r.center().x - 80.0, r.bottom() + 4.0),
                         });
+                        self.menu_opened_this_frame = true;
                     }
                 }
             });
@@ -840,6 +845,8 @@ impl GtermApp {
         }
         if let Some((id, pos)) = menu_at {
             self.menu = Some(MenuState::Block { id, pos });
+            // The opening click must not close the menu the same frame.
+            self.menu_opened_this_frame = true;
         }
     }
 
@@ -886,7 +893,17 @@ impl GtermApp {
                 }
             }
             if canvas.drag_stopped() && self.mouse_down.take().is_some() {
-                reports.push(b"\x1b[<0;m".to_vec());
+                if let Some(pos) = canvas.interact_pointer_pos() {
+                    if let Some(seg) = layout.segment_at_y(pos.y - blocks_rect.top() + scroll) {
+                        let content_x = blocks_rect.left() + blocks::CARD_MARGIN_X + lm.card_pad_h;
+                        let col = ((pos.x - content_x) / m.width).max(0.0) as usize;
+                        let row = seg
+                            .start_abs
+                            .saturating_sub(first_screen)
+                            .min(first_screen + session.term.grid().rows() as u64) as usize;
+                        reports.push(session.mouse_report(0, col, row, true, mods));
+                    }
+                }
             }
         }
         for bytes in reports {
@@ -982,6 +999,8 @@ impl GtermApp {
         // Popup menus.
         let state = self.menu.take();
         if let Some(state) = state {
+            let opening = self.menu_opened_this_frame;
+            self.menu_opened_this_frame = false;
             let (pos, spec, block_id) = match &state {
                 MenuState::Block { id, pos } => (*pos, menu::block_menu_spec(), Some(*id)),
                 MenuState::Tools { pos } => (*pos, menu::tools_menu_spec(), None),
@@ -993,12 +1012,14 @@ impl GtermApp {
                     self.handle_menu_action(action, block_id);
                 }
                 None => {
-                    // Keep open unless the user clicked elsewhere / pressed Esc.
+                    // Keep open unless the user clicked elsewhere / pressed
+                    // Esc. The frame that opened the menu still carries the
+                    // opening click, hence the grace flag.
                     let clicked_outside = ctx.input(|i| {
                         i.pointer.primary_clicked() || i.pointer.secondary_clicked()
                     }) && !menu::pointer_over_menu(ctx);
                     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-                    if !clicked_outside && !esc {
+                    if opening || (!clicked_outside && !esc) {
                         self.menu = Some(state);
                     }
                 }
