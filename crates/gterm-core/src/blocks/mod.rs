@@ -128,10 +128,11 @@ impl BlockTracker {
 
     /// First line of the live prompt zone (the idle prompt the user is
     /// typing on), when no block is open. The app renders this region as the
-    /// pinned input box.
+    /// pinned input box. Heuristic mode reports the last detected prompt
+    /// line (it cannot tell running from idle until the next prompt).
     pub fn prompt_zone(&self) -> Option<u64> {
         if self.open.is_none() {
-            self.last_prompt_abs
+            self.last_prompt_abs.or(self.heuristic_prompt_abs)
         } else {
             None
         }

@@ -45,6 +45,13 @@ pub fn draw_blocks(
     let metrics = *layout.metrics();
     let segments = layout.segments();
     let grid = session.term.grid();
+    // id -> block map: header drawing must not scan all blocks per card.
+    let blocks_by_id: std::collections::HashMap<u64, &gterm_core::Block> = session
+        .tracker
+        .blocks()
+        .iter()
+        .map(|b| (b.id, b))
+        .collect();
 
     for (i, seg) in segments.iter().enumerate() {
         let top = area.top() + (seg.top - scroll);
@@ -52,6 +59,7 @@ pub fn draw_blocks(
         if bottom < area.top() || top > area.bottom() {
             continue;
         }
+        let block = blocks_by_id.get(&seg.id).copied();
         let card = Rect::from_min_max(
             Pos2::new(area.left() + CARD_MARGIN_X, top.max(area.top() - 1.0)),
             Pos2::new(area.right() - CARD_MARGIN_X, bottom.min(area.bottom() + 1.0)),
@@ -103,7 +111,6 @@ pub fn draw_blocks(
         hits.cards.push((seg.id, card));
 
         // Failure indicator: red bar on the card's left edge.
-        let block = session.block_by_id(seg.id);
         let failed = block.is_some_and(|b| matches!(b.state, BlockState::Failed));
         if failed {
             clipped.add(Shape::rect_filled(
@@ -126,6 +133,7 @@ pub fn draw_blocks(
                 &clipped,
                 head,
                 seg,
+                block,
                 session,
                 theme,
                 font_size,
@@ -136,43 +144,42 @@ pub fn draw_blocks(
             );
         }
 
-        // Text rows.
+        // Text rows: only the lines intersecting the viewport. A huge
+        // block must never cost O(all its lines) per frame.
         let cmd_lines = block.map(|b| b.cmd_lines.max(1) as u64).unwrap_or(1);
-        let mut abs = seg.start_abs;
-        while abs <= seg.end_abs {
-            let y = area.top() + (layout.y_of_line(abs).unwrap_or(seg.content_top) - scroll);
-            if y > area.bottom() {
-                break;
-            }
-            if y + metrics.line_h >= area.top() {
-                // Text lives inside the card's horizontal padding, which is
-                // also what the grid column width was sized against.
-                let content_x = card.left() + metrics.card_pad_h;
-                let row_rect = Rect::from_min_max(
-                    Pos2::new(content_x, y),
-                    Pos2::new(card.right() - metrics.card_pad_h, y + metrics.line_h),
-                );
-                // Text selection wash.
-                if let Some((a, b)) = text_selection {
-                    if abs >= a.min(b) && abs <= a.max(b) {
-                        clipped.add(Shape::rect_filled(
-                            row_rect,
-                            CornerRadius::ZERO,
-                            theme.selection,
-                        ));
-                    }
+        let content_x = card.left() + metrics.card_pad_h;
+        let (vis_start, vis_end) =
+            seg.visible_range(scroll, scroll + area.height(), metrics.line_h);
+        let mut abs = vis_start;
+        while abs < vis_end {
+            let y = area.top()
+                + (seg.content_top + (abs - seg.start_abs) as f32 * metrics.line_h - scroll);
+            // Text lives inside the card's horizontal padding, which is
+            // also what the grid column width was sized against.
+            let row_rect = Rect::from_min_max(
+                Pos2::new(content_x, y),
+                Pos2::new(card.right() - metrics.card_pad_h, y + metrics.line_h),
+            );
+            // Text selection wash.
+            if let Some((a, b)) = text_selection {
+                if abs >= a.min(b) && abs <= a.max(b) {
+                    clipped.add(Shape::rect_filled(
+                        row_rect,
+                        CornerRadius::ZERO,
+                        theme.selection,
+                    ));
                 }
-                draw_row(
-                    &clipped,
-                    row_rect,
-                    grid.line(abs),
-                    m,
-                    theme,
-                    font_size,
-                    abs - seg.start_abs < cmd_lines,
-                    find_query,
-                );
             }
+            draw_row(
+                &clipped,
+                row_rect,
+                grid.line(abs),
+                m,
+                theme,
+                font_size,
+                abs - seg.start_abs < cmd_lines,
+                find_query,
+            );
             abs += 1;
         }
     }
@@ -185,6 +192,7 @@ fn draw_header(
     painter: &egui::Painter,
     head: Rect,
     seg: &Segment,
+    block: Option<&gterm_core::Block>,
     session: &Session,
     theme: &Theme,
     font_size: f32,
@@ -197,7 +205,6 @@ fn draw_header(
     let hovered = hover_pos.is_some_and(|p| head.contains(p));
 
     // Status dot.
-    let block = session.block_by_id(seg.id);
     let dot = match block.map(|b| b.state) {
         Some(BlockState::Finished) => theme.ok,
         Some(BlockState::Failed) => theme.err,
@@ -305,7 +312,7 @@ fn draw_row(
         }
     }
 
-    for (start_col, end_col, text, style) in styled_runs(line, 10_000) {
+    for (start_col, end_col, text, style) in styled_runs(line, line.cells().len()) {
         if text.is_empty() {
             continue;
         }

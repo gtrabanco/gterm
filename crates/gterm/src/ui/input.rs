@@ -103,7 +103,7 @@ pub fn draw_input(
         while abs <= ze {
             if let Some(line) = grid.line(abs) {
                 let y = row_y(abs);
-                for (start_col, _end_col, text, style) in super::blocks::styled_runs(line, 10_000) {
+                for (start_col, _end_col, text, style) in super::blocks::styled_runs(line, line.cells().len()) {
                     if text.trim().is_empty() {
                         continue;
                     }

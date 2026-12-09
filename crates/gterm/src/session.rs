@@ -10,8 +10,15 @@ use gterm_core::{
     Block, BlockTracker, Config, GitInfo, Layout, LayoutMetrics, MouseMode, PtyResponse, Term,
     TermEvent,
 };
-use gterm_pty::PtySession;
+use gterm_pty::{PtyPipe, PtySession};
 use gterm_ssh::{SshClient, SshEvent, SshOp};
+
+/// Max PTY bytes parsed per `drain` call: an endless producer (yes, a
+/// runaway build) cannot lock the UI thread; the rest waits in the bounded
+/// pipe and is picked up next frame.
+const DRAIN_BUDGET_BYTES: usize = 1024 * 1024;
+/// Terminal answers (DSR/DA) forwarded to the PTY per drain call.
+const MAX_PTY_RESPONSES_PER_DRAIN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
@@ -25,7 +32,7 @@ pub struct Session {
     pub term: Term,
     pub tracker: BlockTracker,
     pub pty: Option<PtySession>,
-    out_rx: Option<Receiver<Vec<u8>>>,
+    out_pipe: PtyPipe,
     pub ssh: Option<SshClient>,
     ssh_rx: Option<Receiver<SshEvent>>,
     /// Pixel offset scrolled up from the bottom of the block stack.
@@ -40,6 +47,8 @@ pub struct Session {
     pending_status: Vec<String>,
     /// Set when the parser consumed bytes (repaint hint).
     took_output: bool,
+    /// When this session was created (runaway-respawn detection).
+    pub opened_at: Instant,
     /// Line editor for ssh tabs (exec channels take whole commands).
     pub ssh_input: String,
     /// Cursor position inside `ssh_input` (char offset).
@@ -69,8 +78,7 @@ impl Session {
         rows: u16,
         user_at_host: &str,
     ) -> Result<Self, String> {
-        let (tx, rx) = channel();
-        let pty = PtySession::spawn(&config.shell, cols, rows, config.scrollback, tx)?;
+        let (pty, pipe) = PtySession::spawn(&config.shell, cols, rows, config.scrollback)?;
         Ok(Self::build(
             id,
             SessionKind::Local,
@@ -78,7 +86,7 @@ impl Session {
             rows,
             config.scrollback,
             Some(pty),
-            Some(rx),
+            pipe,
             None,
             user_at_host.to_string(),
             std::env::var("HOME").unwrap_or_else(|_| "/".to_string()),
@@ -108,7 +116,7 @@ impl Session {
             rows,
             scrollback,
             None,
-            None,
+            PtyPipe::new(1024),
             Some(client),
             dest.to_string(),
             format!("~ ({dest})"),
@@ -126,7 +134,7 @@ impl Session {
         rows: u16,
         scrollback: usize,
         pty: Option<PtySession>,
-        out_rx: Option<Receiver<Vec<u8>>>,
+        out_pipe: PtyPipe,
         ssh: Option<SshClient>,
         user_at_host: String,
         cwd: String,
@@ -135,7 +143,7 @@ impl Session {
             term: Term::new(cols as usize, rows as usize, scrollback),
             tracker: BlockTracker::new(),
             pty,
-            out_rx,
+            out_pipe,
             ssh,
             ssh_rx: None,
             id,
@@ -147,6 +155,7 @@ impl Session {
             starts: HashMap::new(),
             pending_status: Vec::new(),
             took_output: false,
+            opened_at: Instant::now(),
             ssh_input: String::new(),
             ssh_cursor: 0,
             ssh_history_idx: None,
@@ -168,41 +177,50 @@ impl Session {
         }
     }
 
+    /// Bytes queued in the PTY pipe (diagnostics).
+    pub fn pipe_queued(&self) -> usize {
+        self.out_pipe.queued()
+    }
+
     pub fn resize_pty(&self, cols: u16, rows: u16) {
         if let Some(p) = &self.pty {
             let _ = p.resize(cols, rows);
         }
     }
 
-    /// Drain background channels into the parser. Returns the commands that
-    /// finished this frame (autosuggestion history).
+    /// Drain background channels into the parser, within a per-call byte
+    /// budget so an endless producer cannot lock the UI thread. Returns the
+    /// commands that finished this frame (autosuggestion history).
     pub fn drain(&mut self) -> Vec<String> {
         let mut history = Vec::new();
         match self.kind {
-            SessionKind::Local => loop {
-                match self.out_rx.as_ref().map_or(
-                    Err(std::sync::mpsc::TryRecvError::Disconnected),
-                    |rx| rx.try_recv(),
-                ) {
-                    Ok(chunk) => {
-                        if chunk.is_empty() {
-                            // Reader thread hit EOF: the shell exited.
-                            self.dead = true;
-                            break;
-                        }
-                        history.extend(self.advance(&chunk));
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
+            SessionKind::Local => {
+                let mut budget: usize = DRAIN_BUDGET_BYTES;
+                let mut forwarded = 0usize;
+                loop {
+                    let Some(chunk) = self.out_pipe.recv() else {
+                        break;
+                    };
+                    if chunk.is_empty() {
+                        // EOF marker: the reader thread finished.
                         self.dead = true;
                         break;
                     }
+                    budget = budget.saturating_sub(chunk.len());
+                    history.extend(self.advance(&chunk));
+                    // Forward DSR/DA answers the parser produced, capped so
+                    // a querying program can never make us write forever.
+                    for PtyResponse(bytes) in self.term.take_responses() {
+                        if forwarded < MAX_PTY_RESPONSES_PER_DRAIN {
+                            self.write_pty(&bytes);
+                            forwarded += 1;
+                        }
+                    }
+                    if budget == 0 {
+                        break;
+                    }
                 }
-                // Forward DSR/DA answers the parser produced.
-                for PtyResponse(bytes) in self.term.take_responses() {
-                    self.write_pty(&bytes);
-                }
-            },
+            }
             SessionKind::Ssh => self.drain_ssh(&mut history),
         }
         self.alt_screen = self.term.grid().in_alt_screen();
@@ -403,7 +421,9 @@ impl Session {
     }
 
     /// Idle input zone for the pinned input card, inclusive:
-    /// unclaimed trailing lines (banner, blanks) plus the live prompt.
+    /// unclaimed trailing lines (banner, blanks) plus the live prompt,
+    /// with trailing blank rows trimmed but the prompt line always kept
+    /// (it is blank by design — the app paints the chevron there).
     /// `None` while a block is running (no input box then).
     pub fn input_zone(&self) -> Option<(u64, u64)> {
         let g = self.term.grid();
@@ -420,7 +440,16 @@ impl Session {
                     .map(|b| b.end_abs + 1)
                     .unwrap_or_else(|| g.first_abs());
                 let start = prompt.min(tail).max(g.first_abs());
-                Some((start, g.last_abs()))
+                let mut last_nonblank = prompt.max(start);
+                let mut a = g.last_abs();
+                while a > start {
+                    if g.line(a).is_some_and(|l| !l.text().trim().is_empty()) {
+                        last_nonblank = a;
+                        break;
+                    }
+                    a -= 1;
+                }
+                Some((start, last_nonblank))
             }
             SessionKind::Ssh => {
                 let tail = self
@@ -535,9 +564,8 @@ mod tests {
 
     fn session() -> Session {
         let config = Config::default();
-        // No PTY: pure state tests.
-        let (tx, rx) = channel();
-        drop(tx);
+        // No PTY: pure state tests over a plain pipe. The cap is huge so
+        // test pushes never block; the drain budget is what is under test.
         let mut s = Session::build(
             7,
             SessionKind::Local,
@@ -545,7 +573,7 @@ mod tests {
             6,
             config.scrollback,
             None,
-            Some(rx),
+            PtyPipe::new(64 << 20),
             None,
             "me@box".to_string(),
             "/home/me".to_string(),
@@ -604,5 +632,55 @@ mod tests {
         assert_eq!(s.ssh_char_index(0), 0);
         assert_eq!(s.ssh_char_index(2), 3); // after 'é'
         assert_eq!(s.ssh_char_index(5), s.ssh_input.len());
+    }
+
+    #[test]
+    fn drain_respects_the_per_call_budget() {
+        let mut s = session();
+        // 3 MB queued, 1 MB budget: the first drain leaves a backlog.
+        for _ in 0..3072 {
+            assert!(s.out_pipe_push_for_test(vec![b'x'; 1024]));
+        }
+        s.drain();
+        let queued_after_first = s.pipe_queued();
+        assert!(queued_after_first > 0, "budget must leave a backlog");
+        // Keep draining until the pipe empties without hanging.
+        let mut calls = 1;
+        while s.pipe_queued() > 0 {
+            s.drain();
+            calls += 1;
+            assert!(calls < 100, "drain must make progress");
+        }
+        assert!(!s.dead);
+    }
+
+    #[test]
+    fn eof_marker_marks_the_session_dead() {
+        let mut s = session();
+        assert!(s.out_pipe_push_for_test(b"out\n".to_vec()));
+        s.drain();
+        assert!(!s.dead, "normal chunks never kill the session");
+        assert!(s.out_pipe_push_for_test(Vec::new())); // EOF marker
+        s.drain();
+        assert!(s.dead, "EOF marker must kill the session");
+    }
+
+    #[test]
+    fn input_zone_trims_blank_rows_but_keeps_the_prompt() {
+        let mut s = session();
+        s.advance(b"\x1b]133;A;cwd=/srv\x07".as_slice());
+        // 6 rows, prompt on line 0, rest blank: zone must be (0, 0).
+        assert_eq!(s.input_zone(), Some((0, 0)));
+        // Typed text extends the zone to the typing line.
+        s.advance(b"git st".as_slice());
+        assert_eq!(s.input_zone(), Some((0, 0)));
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    #[doc(hidden)]
+    pub fn out_pipe_push_for_test(&self, chunk: Vec<u8>) -> bool {
+        self.out_pipe.push_for_test(chunk)
     }
 }

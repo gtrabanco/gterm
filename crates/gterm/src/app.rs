@@ -67,6 +67,9 @@ pub struct GtermApp {
     pending_focus: Option<Id>,
     /// Blocks viewport height last frame (scroll math).
     last_blocks_h: f32,
+    /// Timestamps of recent auto-respawns (runaway shell guard).
+    respawn_times: Vec<std::time::Instant>,
+    frame_no: usize,
 }
 
 impl GtermApp {
@@ -115,6 +118,8 @@ impl GtermApp {
             ctx_handle: None,
             pending_focus: None,
             last_blocks_h: 300.0,
+            respawn_times: Vec::new(),
+            frame_no: 0,
         };
         app.open_local_tab();
         app
@@ -153,6 +158,10 @@ impl GtermApp {
     }
 
     fn close_tab(&mut self, index: usize) {
+        self.close_tab_internal(index, true);
+    }
+
+    fn close_tab_internal(&mut self, index: usize, allow_respawn: bool) {
         if index >= self.sessions.len() {
             return;
         }
@@ -162,7 +171,7 @@ impl GtermApp {
             ssh.send(SshOp::Close);
         }
         drop(s);
-        if closing_last {
+        if closing_last && allow_respawn {
             self.open_local_tab();
         } else {
             self.active = self.active.min(self.sessions.len().saturating_sub(1));
@@ -227,9 +236,31 @@ impl GtermApp {
                 dead.push(i);
             }
         }
-        for i in dead.into_iter().rev() {
-            self.toasts.push("session ended".to_string());
-            self.close_tab(i);
+        // Auto-close dead sessions; guard against a spawn/die loop when a
+        // shell refuses to stay up (broken rc, exec in .zshrc, ...).
+        if !dead.is_empty() {
+            let now = std::time::Instant::now();
+            self.respawn_times
+                .retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+            for s in &self.sessions {
+                if s.opened_at.elapsed() > Duration::from_secs(5) {
+                    self.respawn_times.clear();
+                    break;
+                }
+            }
+            let allow = self.respawn_times.len() < 4;
+            for i in dead.into_iter().rev() {
+                self.toasts.push("session ended".to_string());
+                let was_last = self.sessions.len() == 1;
+                self.close_tab_internal(i, allow);
+                if was_last && allow {
+                    self.respawn_times.push(now);
+                }
+            }
+            if !allow {
+                self.toasts
+                    .push("shell keeps exiting — stopped respawning".to_string());
+            }
         }
         changed
     }
@@ -246,6 +277,7 @@ impl eframe::App for GtermApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let t0 = std::time::Instant::now();
         let ctx = ui.ctx().clone();
         self.ctx_handle = Some(ctx.clone());
         self.hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -278,7 +310,27 @@ impl eframe::App for GtermApp {
             self.last_title = title.clone();
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
+
+        if debug_enabled() {
+            self.frame_no += 1;
+            if self.frame_no % 120 == 0 {
+                let queues: Vec<usize> =
+                    self.sessions.iter().map(|s| s.pipe_queued()).collect();
+                eprintln!(
+                    "[gterm] frame {} took {:?}, pipe queues {:?}",
+                    self.frame_no,
+                    t0.elapsed(),
+                    queues
+                );
+            }
+        }
     }
+}
+
+/// GTERM_DEBUG=1 prints frame timing + PTY queue depth every ~120 frames.
+fn debug_enabled() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("GTERM_DEBUG").is_some())
 }
 
 // ---- chrome panels ----

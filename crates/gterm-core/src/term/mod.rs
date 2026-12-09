@@ -254,6 +254,12 @@ impl Perform for Term {
                     self.responses.push(PtyResponse(resp.into_bytes()));
                 }
             }
+            'c' => {
+                // Primary device attributes (DA1): vim/tmux query this at
+                // startup and stall without an answer. A minimal VT102-class
+                // reply keeps them moving.
+                self.responses.push(PtyResponse(b"\x1b[?6c".to_vec()));
+            }
             'h' | 'l' => {
                 let set = action == 'h';
                 if intermediates.contains(&b'?') {

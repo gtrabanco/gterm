@@ -247,3 +247,28 @@ fn clear_screen_keeps_blocks_and_reopens_zone_at_top() {
     assert_eq!(zone, term.grid().cursor_abs());
     assert_eq!(zone, term.grid().total_lines() - term.grid().rows() as u64);
 }
+
+#[test]
+fn heuristic_mode_sets_prompt_zone_and_blocks() {
+    let mut term = Term::new(40, 8, 100);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"~ $ ls\r\nfile1\r\n");
+    assert!(tracker.blocks().is_empty(), "no closing prompt yet");
+    step(&mut term, &mut tracker, b"~ $ ");
+    assert_eq!(tracker.blocks().len(), 1);
+    assert_eq!(tracker.blocks()[0].command, "ls");
+    let zone = tracker.prompt_zone().expect("heuristic zone");
+    assert_eq!(zone, 2, "zone starts at the detected prompt line");
+}
+
+#[test]
+fn heuristic_pass_skips_rescans_of_unchanged_grid() {
+    let mut term = Term::new(40, 8, 100);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"~ $ ls\r\nfile1\r\n~ $ ");
+    let blocks_after_first = tracker.blocks().len();
+    // Re-delivering events against the same grid must not duplicate blocks.
+    tracker.on_events(&[], term.grid());
+    tracker.on_events(&[], term.grid());
+    assert_eq!(tracker.blocks().len(), blocks_after_first);
+}

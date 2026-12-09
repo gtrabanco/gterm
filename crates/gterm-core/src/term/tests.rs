@@ -286,3 +286,10 @@ fn mouse_modes_and_paste_flags() {
     assert!(!t.grid().sgr_mouse());
     assert!(!t.grid().bracketed_paste());
 }
+
+#[test]
+fn primary_device_attributes_get_a_response() {
+    let mut t = Term::new(20, 5, 100);
+    feed(&mut t, "\x1b[c");
+    assert_eq!(t.take_responses(), vec![PtyResponse(b"\x1b[?6c".to_vec())]);
+}

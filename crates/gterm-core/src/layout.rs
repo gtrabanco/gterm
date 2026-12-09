@@ -69,6 +69,24 @@ impl Segment {
     pub fn line_count(&self) -> u64 {
         self.end_abs - self.start_abs + 1
     }
+
+    /// Inclusive start / exclusive end of the absolute line range whose
+    /// rows intersect the content-space viewport `[view_top, view_bottom)`.
+    /// Lets renderers cost O(visible lines) instead of O(all block lines)
+    /// when a block is huge.
+    pub fn visible_range(&self, view_top: f32, view_bottom: f32, line_h: f32) -> (u64, u64) {
+        let line_h = line_h.max(0.001);
+        let count = self.line_count();
+        let content_bottom = self.content_top + count as f32 * line_h;
+        if view_bottom <= self.content_top || view_top >= content_bottom {
+            return (self.start_abs, self.start_abs); // no intersection
+        }
+        let rel_top = (view_top - self.content_top).max(0.0);
+        let rel_bottom = (view_bottom - self.content_top).min(count as f32 * line_h);
+        let i_min = (rel_top / line_h).floor() as u64;
+        let i_max = ((rel_bottom / line_h).ceil() as u64).clamp(i_min + 1, count);
+        (self.start_abs + i_min, self.start_abs + i_max)
+    }
 }
 
 /// Stack of segments in content space (y grows downward, y=0 is the oldest
@@ -297,5 +315,41 @@ mod tests {
             prev = s.bottom;
         }
         assert_eq!(l.segments().len(), 20);
+    }
+
+    fn bare_metrics() -> LayoutMetrics {
+        LayoutMetrics {
+            line_h: 10.0,
+            card_gap: 0.0,
+            card_head: 0.0,
+            card_pad_v: 0.0,
+            card_pad_h: 0.0,
+        }
+    }
+
+    #[test]
+    fn visible_range_slices_viewport_only() {
+        // 100-line block (100..199), content_top = 0, line_h = 10.
+        let l = Layout::build(&[(1, 100, 199)], 100, bare_metrics());
+        let s = &l.segments()[0];
+        assert_eq!(s.content_top, 0.0);
+        assert_eq!(s.visible_range(0.0, 30.0, 10.0), (100, 103));
+        assert_eq!(s.visible_range(38.0, 58.0, 10.0), (103, 106));
+        assert_eq!(s.visible_range(970.0, 2000.0, 10.0), (197, 200));
+        // Fully above/below the card: empty range.
+        assert_eq!(s.visible_range(-50.0, -20.0, 10.0), (100, 100));
+        assert_eq!(s.visible_range(5000.0, 5100.0, 10.0), (100, 100));
+    }
+
+    #[test]
+    fn visible_range_respects_content_top() {
+        // With a header + pad, content starts at head 6 + pad 2 = 8.
+        let l = Layout::build(&[(1, 0, 4)], 0, metrics());
+        let s = &l.segments()[0];
+        assert_eq!(s.content_top, 8.0);
+        // Viewport [0, 20): line 0 (y 8..18) and line 1 (y 18..28).
+        assert_eq!(s.visible_range(0.0, 20.0, 10.0), (0, 2));
+        // Viewport [30, 40): line 2 y 28..38 intersects (38 > 30).
+        assert_eq!(s.visible_range(30.0, 40.0, 10.0), (2, 4));
     }
 }
