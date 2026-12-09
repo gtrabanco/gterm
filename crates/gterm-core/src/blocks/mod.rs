@@ -36,6 +36,8 @@ pub struct Block {
     /// Snapshot of command + output taken when the block closed. Survives
     /// scrollback eviction.
     pub text: Option<String>,
+    /// Lines occupied by the typed command (1, or more when it wrapped).
+    pub cmd_lines: u32,
     pub state: BlockState,
     pub source: BlockSource,
     pub git: Option<GitInfo>,
@@ -249,6 +251,7 @@ impl BlockTracker {
             start_abs: start,
             end_abs: end,
             text,
+            cmd_lines: ((open.cmd_end_hint.saturating_sub(start) + 1).max(1)) as u32,
             state,
             source: open.source,
             git: open.git,
@@ -306,6 +309,7 @@ impl BlockTracker {
             start_abs: start,
             end_abs: end,
             text,
+            cmd_lines: 1,
             state: BlockState::Unknown,
             source: BlockSource::Heuristic,
             git: None,

@@ -39,6 +39,10 @@ pub struct GtermApp {
     block_started: std::collections::HashMap<u64, std::time::Instant>,
     /// Measured duration per closed block, by id.
     block_duration: std::collections::HashMap<u64, std::time::Duration>,
+    /// Input-box rects registered this frame: (block_id, rect).
+    frame_input_boxes: Vec<(u64, Rect)>,
+    /// Open popup menu: (block_id, click position).
+    block_menu: Option<(u64, Pos2)>,
 
     // SSH
     ssh: Option<SshClient>,
@@ -91,6 +95,8 @@ impl GtermApp {
             frame_boundaries: Vec::new(),
             block_started: std::collections::HashMap::new(),
             block_duration: std::collections::HashMap::new(),
+            frame_input_boxes: Vec::new(),
+            block_menu: None,
             ssh: None,
             ssh_events: None,
             ssh_dest_input: String::new(),
@@ -254,7 +260,8 @@ impl eframe::App for GtermApp {
         }
 
         self.render_grid(&ctx, ui.painter(), rect, cols, rows);
-        self.render_blocks(&ctx, rect, rows);
+        self.render_blocks(&ctx, rect, cols, rows);
+        self.render_block_menu(&ctx);
         self.handle_mouse(ui, rect, rows as usize);
         self.render_ime_host(ui, &ctx);
         self.ssh_ui(&ctx);
@@ -383,7 +390,7 @@ impl GtermApp {
         }
     }
 
-    fn render_blocks(&mut self, ctx: &egui::Context, rect: Rect, rows: u16) {
+    fn render_blocks(&mut self, ctx: &egui::Context, rect: Rect, _cols: u16, rows: u16) {
         if !self.config.block_headers {
             return;
         }
@@ -396,170 +403,131 @@ impl GtermApp {
         let blocks: Vec<Block> = self.tracker.blocks().to_vec();
         let font_size = self.config.font_size;
 
-        // Vertical breathing room so the outline never hugs the first line.
-        const PAD_Y: f32 = 4.0;
-        const CHIP_INSET: f32 = 14.0;
-        const CHIP_DOT: f32 = 7.0;
-        const CHIP_TEXT_GAP: f32 = 10.0;
-        const CHIP_PAD_R: f32 = 14.0;
+        // Warp-style layout: input box only, no outline around the output,
+        // roomy vertical gaps between blocks.
+        const BOX_RADIUS: f32 = 6.0;
+        const BOX_PAD_Y: f32 = 3.0;
+        const DOT_R: f32 = 3.5;
+        const DOT_GAP: f32 = 12.0;
 
+        self.frame_input_boxes.clear();
         for block in &blocks {
-            let y_top = self.row_y(block.start_abs, first, rect.min.y, m.height) - PAD_Y;
-            let y_bottom = self.row_y(block.end_abs, first, rect.min.y, m.height)
-                + m.height
-                + PAD_Y;
-            if y_bottom < rect.min.y || y_top > rect.max.y {
+            let cmd_lines = block.cmd_lines.max(1) as u64;
+            let in_top = self.row_y(block.start_abs, first, rect.min.y, m.height) - BOX_PAD_Y;
+            let in_bottom = self.row_y(
+                block.start_abs + cmd_lines - 1,
+                first,
+                rect.min.y,
+                m.height,
+            ) + m.height + BOX_PAD_Y;
+            if in_bottom < rect.min.y || in_top > rect.max.y {
                 continue;
             }
-            let block_rect = Rect::from_min_max(
-                Pos2::new(rect.min.x, y_top.max(rect.min.y)),
-                Pos2::new(rect.max.x, y_bottom.min(rect.max.y)),
+            // Inset the box so it does not touch the window edges.
+            let in_rect = Rect::from_min_max(
+                Pos2::new(rect.min.x + 2.0, in_top.max(rect.min.y)),
+                Pos2::new(rect.max.x - 2.0, in_bottom.min(rect.max.y)),
             );
-            let hovered = hover_pos.map(|p| block_rect.contains(p)).unwrap_or(false);
-            if hovered {
-                // Subtle wash so the hovered block reads as one unit.
-                painter.rect_filled(block_rect, 6.0, theme.block_hover_bg);
-            }
-            painter.rect_stroke(
-                block_rect,
-                6.0,
-                Stroke::new(
-                    if hovered { 1.5 } else { 1.0 },
-                    if hovered {
-                        theme.block_border_hover
-                    } else {
-                        theme.block_border
-                    },
-                ),
-                egui::StrokeKind::Inside,
+            let hovered = hover_pos.map(|p| in_rect.contains(p)).unwrap_or(false);
+            painter.rect_filled(
+                in_rect,
+                BOX_RADIUS,
+                if hovered {
+                    theme.block_input_bg_hover
+                } else {
+                    theme.block_input_bg
+                },
             );
 
-            // Header chip: floats above the top border so it never covers
-            // the prompt line inside the block. Clamped to the viewport.
-            let dur = self
-                .block_duration
-                .get(&block.id)
-                .map(|d| format_duration(*d));
-            let dur_w = dur.as_deref().map_or(0.0, |s| {
-                s.chars().count() as f32 * m.width * 0.7 + 10.0
-            });
-            let text_w = block.command.chars().count() as f32 * m.width * 0.8;
-            let chip_w = (CHIP_INSET + CHIP_DOT + CHIP_TEXT_GAP + text_w + dur_w + CHIP_PAD_R)
-                .min(block_rect.width() - CHIP_INSET - 8.0);
-            let chip_h = (m.height + 10.0).max(24.0);
-            let chip_y = if block_rect.min.y - chip_h * 0.5 - 2.0 > rect.min.y + 2.0 {
-                block_rect.min.y - chip_h * 0.5 - 2.0
-            } else {
-                // First visible block: keep the chip on the border line.
-                block_rect.min.y
-            };
-            let chip_rect = Rect::from_min_size(
-                Pos2::new(block_rect.min.x + CHIP_INSET, chip_y),
-                Vec2::new(chip_w, chip_h),
-            );
-            painter.rect_filled(chip_rect, chip_h * 0.35, theme.block_header_bg);
+            // Exit dot on the left edge of the input box (Warp-style).
             let dot = match block.state {
                 BlockState::Finished => theme.ok,
                 BlockState::Failed => theme.err,
                 _ => theme.block_header_fg,
             };
             painter.circle_filled(
-                Pos2::new(
-                    chip_rect.min.x + CHIP_INSET + CHIP_DOT * 0.5,
-                    chip_rect.center().y,
-                ),
-                CHIP_DOT * 0.5,
+                Pos2::new(in_rect.min.x + DOT_GAP - 4.0, in_rect.center().y),
+                DOT_R,
                 dot,
             );
-            let max_chars = (((chip_w - CHIP_INSET - CHIP_DOT - CHIP_TEXT_GAP - dur_w - CHIP_PAD_R)
-                / (m.width * 0.8)) as usize)
-                .max(0);
-            painter.text(
-                Pos2::new(
-                    chip_rect.min.x + CHIP_INSET + CHIP_DOT + CHIP_TEXT_GAP,
-                    chip_rect.center().y,
-                ),
-                Align2::LEFT_CENTER,
-                truncate_chars(&block.command, max_chars),
-                FontId::monospace(font_size * 0.8),
-                theme.block_header_fg,
-            );
-            if let Some(d) = dur {
-                painter.text(
-                    Pos2::new(chip_rect.right() - CHIP_PAD_R, chip_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    d,
-                    FontId::monospace(font_size * 0.7),
-                    theme.block_header_fg,
-                );
-            }
-            if let Some(git) = &block.git {
-                let badge = format!("{}{}", git.branch, if git.dirty { " *" } else { "" });
-                painter.text(
-                    Pos2::new(chip_rect.right() + 8.0, chip_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    badge,
-                    FontId::monospace(font_size * 0.7),
-                    theme.block_border_hover,
-                );
+
+            // Duration pill on the right, only on hover.
+            let dur = self.block_duration.get(&block.id).map(|d| format_duration(*d));
+            if hovered {
+                if let Some(d) = &dur {
+                    let pill_w = d.chars().count() as f32 * m.width * 0.7 + 14.0;
+                    let pill_h = (m.height + 6.0).max(20.0);
+                    let pill_rect = Rect::from_min_size(
+                        Pos2::new(in_rect.right() - pill_w - 8.0, in_rect.center().y - pill_h * 0.5),
+                        Vec2::new(pill_w, pill_h),
+                    );
+                    painter.rect_filled(pill_rect, pill_rect.height() * 0.5, theme.pill_bg);
+                    painter.text(
+                        pill_rect.center(),
+                        Align2::CENTER_CENTER,
+                        d,
+                        FontId::monospace(font_size * 0.7),
+                        theme.block_header_fg,
+                    );
+                }
+                // Git badge after the command line, right side.
+                if let Some(git) = &block.git {
+                    let badge = format!("{}{}", git.branch, if git.dirty { " *" } else { "" });
+                    let badge_w = badge.chars().count() as f32 * m.width * 0.7 + 16.0;
+                    let px = if dur.is_some() {
+                        in_rect.right() - badge_w - pill_offset(&dur, m.width) - 14.0
+                    } else {
+                        in_rect.right() - badge_w - 8.0
+                    };
+                    painter.text(
+                        Pos2::new(px.max(in_rect.min.x + DOT_GAP + 12.0), in_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        badge,
+                        FontId::monospace(font_size * 0.7),
+                        theme.block_header_fg,
+                    );
+                }
             }
 
-            // Action bar, only while hovered, docked inside the top-right
-            // corner of the block (never a persistent popup over it).
-            if hovered {
-                self.render_action_bar(ctx, block_rect, block);
-            }
+            self.frame_input_boxes.push((block.id, in_rect));
         }
     }
 
-    /// Compact hover toolbar docked inside the block's top-right corner.
-    /// Real egui widgets, so hit-testing and clicks come for free.
-    fn render_action_bar(&mut self, ctx: &egui::Context, block_rect: Rect, block: &Block) {
-        let m = self.metrics;
-        let bar_font = FontId::monospace(self.config.font_size * 0.72);
-        let cw = m.width * 0.72;
-        let labels = [("copy output", true), ("copy all", true), ("rerun", false)];
-        let btn_pad = 10.0;
-        let bar_w: f32 = labels
-            .iter()
-            .map(|(t, _)| t.chars().count() as f32 * cw + btn_pad * 2.0)
-            .sum::<f32>()
-            + 8.0 * (labels.len() - 1) as f32
-            + 6.0;
-        let bar_pos = Pos2::new(
-            (block_rect.right() - bar_w - 8.0).max(block_rect.left() + 8.0),
-            block_rect.top() + 5.0,
-        );
-        egui::Area::new(Id::unique(("gterm-bar", block.id)))
+    /// The old-style popup menu: click a block's input box and choose what
+    /// to copy (or rerun). Opens below the click point, never over the box.
+    fn render_block_menu(&mut self, ctx: &egui::Context) {
+        let Some((id, pos)) = self.block_menu else { return };
+        egui::Area::new(Id::unique(("gterm-menu", id)))
             .order(Order::Tooltip)
-            .fixed_pos(bar_pos)
+            .fixed_pos(pos)
             .constrain(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.style_mut().spacing.item_spacing = Vec2::new(4.0, 0.0);
-                    ui.horizontal(|ui| {
-                        for (label, is_copy) in labels {
-                            if ui.add(egui::Button::new(
-                                egui::RichText::new(label).font(bar_font.clone()),
-                            )).clicked()
-                            {
-                                if is_copy {
-                                    let text = match label {
-                                        "copy output" => block.output_text(),
-                                        "copy all" => block.text.clone().unwrap_or_default(),
-                                        _ => block.command.clone(),
-                                    };
-                                    ctx.copy_text(text);
-                                } else if self.ssh_block_ids.contains(&block.id) {
-                                    if let Some(ssh) = &self.ssh {
-                                        ssh.send(SshOp::Exec(block.command.clone()));
-                                    }
-                                } else {
-                                    self.write_pty(format!("{}\r", block.command).as_bytes());
-                                }
+                    ui.set_min_width(180.0);
+                    let block = self.tracker.blocks().iter().find(|b| b.id == id).cloned();
+                    let Some(block) = block else { return };
+                    if ui.button("Copy output").clicked() {
+                        ctx.copy_text(block.output_text());
+                        self.block_menu = None;
+                    }
+                    if ui.button("Copy command").clicked() {
+                        ctx.copy_text(block.command.clone());
+                        self.block_menu = None;
+                    }
+                    if ui.button("Copy command + output").clicked() {
+                        ctx.copy_text(block.text.clone().unwrap_or_default());
+                        self.block_menu = None;
+                    }
+                    if ui.button("Rerun").clicked() {
+                        if self.ssh_block_ids.contains(&id) {
+                            if let Some(ssh) = &self.ssh {
+                                ssh.send(SshOp::Exec(block.command.clone()));
                             }
+                        } else {
+                            self.write_pty(format!("{}\r", block.command).as_bytes());
                         }
-                    });
+                        self.block_menu = None;
+                    }
                 });
             });
     }
@@ -834,7 +802,20 @@ impl GtermApp {
         let response = ui.interact(rect, Id::unique("gterm-canvas"), Sense::CLICK | Sense::DRAG);
 
         if response.clicked() {
-            // Plain click: clear selection, keep focus in the terminal.
+            if let Some(pos) = response.interact_pointer_pos() {
+                let hit = self
+                    .frame_input_boxes
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(id, _)| *id);
+                if let Some(id) = hit {
+                    // Menu opens below-right of the click so it never sits
+                    // on top of the box it belongs to.
+                    self.block_menu = Some((id, pos + Vec2::new(6.0, m.height + 4.0)));
+                    return;
+                }
+            }
+            self.block_menu = None;
             self.selection = None;
         }
 
@@ -946,19 +927,6 @@ fn y_to_abs(y: f32, rect: Rect, first: u64, line_h: f32) -> u64 {
     first + (((y - rect.min.y) / line_h.max(0.001)) as u64)
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        s.to_string()
-    } else if max > 1 {
-        let mut out: String = chars[..max - 1].iter().collect();
-        out.push('\u{2026}');
-        out
-    } else {
-        String::new()
-    }
-}
-
 /// Compact wall-clock duration for the block chip.
 fn format_duration(d: std::time::Duration) -> String {
     let ms = d.as_millis() as u64;
@@ -969,4 +937,11 @@ fn format_duration(d: std::time::Duration) -> String {
     } else {
         format!("{}:{:02}", ms / 60_000, (ms % 60_000) / 1000)
     }
+}
+
+/// Width consumed by the duration pill in the hover row.
+fn pill_offset(dur: &Option<String>, cw: f32) -> f32 {
+    dur.as_deref().map_or(0.0, |s| {
+        s.chars().count() as f32 * cw * 0.7 + 14.0 + 8.0
+    })
 }
