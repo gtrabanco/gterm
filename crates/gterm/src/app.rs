@@ -5,7 +5,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use egui::{Align2, Color32, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, Vec2};
 
-use gterm_core::{Block, BlockState, PtyResponse, Term, TermEvent};
+use gterm_core::{BlockState, PtyResponse, Term, TermEvent};
 use gterm_pty::PtySession;
 use gterm_ssh::{SshClient, SshEvent, SshOp};
 
@@ -39,8 +39,10 @@ pub struct GtermApp {
     block_started: std::collections::HashMap<u64, std::time::Instant>,
     /// Measured duration per closed block, by id.
     block_duration: std::collections::HashMap<u64, std::time::Duration>,
-    /// Input-box rects registered this frame: (block_id, rect).
-    frame_input_boxes: Vec<(u64, Rect)>,
+    /// Pointer position cached at frame start for hover checks.
+    hover_pos: Option<Pos2>,
+    /// Block rects registered this frame: (block_id, rect).
+    frame_block_rects: Vec<(u64, Rect)>,
     /// Open popup menu: (block_id, click position).
     block_menu: Option<(u64, Pos2)>,
 
@@ -95,7 +97,8 @@ impl GtermApp {
             frame_boundaries: Vec::new(),
             block_started: std::collections::HashMap::new(),
             block_duration: std::collections::HashMap::new(),
-            frame_input_boxes: Vec::new(),
+            hover_pos: None,
+            frame_block_rects: Vec::new(),
             block_menu: None,
             ssh: None,
             ssh_events: None,
@@ -234,6 +237,7 @@ impl eframe::App for GtermApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.hover_pos = ctx.input(|i| i.pointer.hover_pos());
         self.handle_dropped_files(&ctx);
         self.handle_keys(&ctx);
 
@@ -259,10 +263,11 @@ impl eframe::App for GtermApp {
             }
         }
 
+        self.paint_block_tints(ui.painter(), rect, rows as usize);
         self.render_grid(&ctx, ui.painter(), rect, cols, rows);
-        self.render_blocks(&ctx, rect, cols, rows);
+        self.paint_block_chrome(&ctx, rect, rows as usize);
         self.render_block_menu(&ctx);
-        self.handle_mouse(ui, rect, rows as usize);
+        self.handle_mouse(&ctx, ui, rect, rows as usize);
         self.render_ime_host(ui, &ctx);
         self.ssh_ui(&ctx);
 
@@ -390,106 +395,105 @@ impl GtermApp {
         }
     }
 
-    fn render_blocks(&mut self, ctx: &egui::Context, rect: Rect, _cols: u16, rows: u16) {
-        if !self.config.block_headers {
-            return;
-        }
-        let painter =
-            ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("gterm-blocks-overlay")));
+    /// Warp-style: resting blocks have no background; the hovered block gets
+    /// a full-height tint (input line + output) with rounded corners, painted
+    /// UNDER the grid text. Registers hit rects for click/menu handling.
+    fn paint_block_tints(&mut self, painter: &egui::Painter, rect: Rect, rows: usize) {
         let m = self.metrics;
         let theme = self.theme.clone();
-        let first = self.first_visible_abs(rows as usize);
-        let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-        let blocks: Vec<Block> = self.tracker.blocks().to_vec();
-        let font_size = self.config.font_size;
-
-        // Warp-style layout: input box only, no outline around the output,
-        // roomy vertical gaps between blocks.
-        const BOX_RADIUS: f32 = 6.0;
-        const BOX_PAD_Y: f32 = 3.0;
-        const DOT_R: f32 = 3.5;
-        const DOT_GAP: f32 = 12.0;
-
-        self.frame_input_boxes.clear();
-        for block in &blocks {
-            let cmd_lines = block.cmd_lines.max(1) as u64;
-            let in_top = self.row_y(block.start_abs, first, rect.min.y, m.height) - BOX_PAD_Y;
-            let in_bottom = self.row_y(
-                block.start_abs + cmd_lines - 1,
-                first,
-                rect.min.y,
-                m.height,
-            ) + m.height + BOX_PAD_Y;
-            if in_bottom < rect.min.y || in_top > rect.max.y {
+        let first = self.first_visible_abs(rows);
+        let hover_pos = self.hover_pos;
+        self.frame_block_rects.clear();
+        for block in self.tracker.blocks() {
+            let y_top = self.row_y(block.start_abs, first, rect.min.y, m.height) - 2.0;
+            let y_bottom = self.row_y(block.end_abs, first, rect.min.y, m.height)
+                + m.height
+                + 2.0;
+            if y_bottom < rect.min.y || y_top > rect.max.y {
                 continue;
             }
-            // Inset the box so it does not touch the window edges.
-            let in_rect = Rect::from_min_max(
-                Pos2::new(rect.min.x + 2.0, in_top.max(rect.min.y)),
-                Pos2::new(rect.max.x - 2.0, in_bottom.min(rect.max.y)),
+            let block_rect = Rect::from_min_max(
+                Pos2::new(rect.min.x + 2.0, y_top.max(rect.min.y)),
+                Pos2::new(rect.max.x - 2.0, y_bottom.min(rect.max.y)),
             );
-            let hovered = hover_pos.map(|p| in_rect.contains(p)).unwrap_or(false);
-            painter.rect_filled(
-                in_rect,
-                BOX_RADIUS,
-                if hovered {
-                    theme.block_input_bg_hover
-                } else {
-                    theme.block_input_bg
-                },
-            );
+            let hovered = hover_pos.map(|p| block_rect.contains(p)).unwrap_or(false);
+            if hovered {
+                painter.rect_filled(block_rect, 8.0, theme.block_hover);
+            }
+            self.frame_block_rects.push((block.id, block_rect));
+        }
+    }
 
-            // Exit dot on the left edge of the input box (Warp-style).
+    /// Chrome painted OVER the text, only while hovered: exit dot at the
+    /// left edge of the input line, duration pill at its right. Registering
+    /// happens in paint_block_tints (full block is the click target).
+    fn paint_block_chrome(&mut self, ctx: &egui::Context, rect: Rect, rows: usize) {
+        let m = self.metrics;
+        let theme = self.theme.clone();
+        let first = self.first_visible_abs(rows);
+        let font_size = self.config.font_size;
+        let Some(hover_pos) = self.hover_pos else { return };
+
+        for block in self.tracker.blocks() {
+            let cmd_lines = block.cmd_lines.max(1) as u64;
+            let in_top = self.row_y(block.start_abs, first, rect.min.y, m.height);
+            let in_bottom = self.row_y(block.start_abs + cmd_lines - 1, first, rect.min.y, m.height)
+                + m.height;
+            let in_rect = Rect::from_min_max(
+                Pos2::new(rect.min.x + 2.0, in_top),
+                Pos2::new(rect.max.x - 2.0, in_bottom),
+            );
+            if !in_rect.contains(hover_pos) {
+                continue;
+            }
+            let painter =
+                ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("gterm-chrome")));
+
+            // Exit dot, vertically centered on the input line.
             let dot = match block.state {
                 BlockState::Finished => theme.ok,
                 BlockState::Failed => theme.err,
                 _ => theme.block_header_fg,
             };
             painter.circle_filled(
-                Pos2::new(in_rect.min.x + DOT_GAP - 4.0, in_rect.center().y),
-                DOT_R,
+                Pos2::new(in_rect.min.x + 10.0, in_rect.center().y),
+                3.5,
                 dot,
             );
 
-            // Duration pill on the right, only on hover.
-            let dur = self.block_duration.get(&block.id).map(|d| format_duration(*d));
-            if hovered {
-                if let Some(d) = &dur {
-                    let pill_w = d.chars().count() as f32 * m.width * 0.7 + 14.0;
-                    let pill_h = (m.height + 6.0).max(20.0);
-                    let pill_rect = Rect::from_min_size(
-                        Pos2::new(in_rect.right() - pill_w - 8.0, in_rect.center().y - pill_h * 0.5),
-                        Vec2::new(pill_w, pill_h),
-                    );
-                    painter.rect_filled(pill_rect, pill_rect.height() * 0.5, theme.pill_bg);
-                    painter.text(
-                        pill_rect.center(),
-                        Align2::CENTER_CENTER,
-                        d,
-                        FontId::monospace(font_size * 0.7),
-                        theme.block_header_fg,
-                    );
-                }
-                // Git badge after the command line, right side.
+            // Duration pill, right side of the input line.
+            if let Some(d) = self.block_duration.get(&block.id) {
+                let d = format_duration(*d);
+                let pill_w = d.chars().count() as f32 * m.width * 0.7 + 16.0;
+                let pill_h = (m.height + 6.0).max(20.0);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(
+                        in_rect.right() - pill_w - 10.0,
+                        in_rect.center().y - pill_h * 0.5,
+                    ),
+                    Vec2::new(pill_w, pill_h),
+                );
+                painter.rect_filled(pill_rect, pill_rect.height() * 0.5, theme.pill_bg);
+                painter.text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    d,
+                    FontId::monospace(font_size * 0.7),
+                    theme.block_header_fg,
+                );
+
+                // Git badge next to the pill.
                 if let Some(git) = &block.git {
                     let badge = format!("{}{}", git.branch, if git.dirty { " *" } else { "" });
-                    let badge_w = badge.chars().count() as f32 * m.width * 0.7 + 16.0;
-                    let px = if dur.is_some() {
-                        in_rect.right() - badge_w - pill_offset(&dur, m.width) - 14.0
-                    } else {
-                        in_rect.right() - badge_w - 8.0
-                    };
                     painter.text(
-                        Pos2::new(px.max(in_rect.min.x + DOT_GAP + 12.0), in_rect.center().y),
-                        Align2::LEFT_CENTER,
+                        Pos2::new(pill_rect.min.x - 14.0, in_rect.center().y),
+                        Align2::RIGHT_CENTER,
                         badge,
                         FontId::monospace(font_size * 0.7),
                         theme.block_header_fg,
                     );
                 }
             }
-
-            self.frame_input_boxes.push((block.id, in_rect));
         }
     }
 
@@ -797,26 +801,40 @@ impl GtermApp {
         }
     }
 
-    fn handle_mouse(&mut self, ui: &mut egui::Ui, rect: Rect, rows: usize) {
+    fn handle_mouse(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: Rect, rows: usize) {
         let m = self.metrics;
         let response = ui.interact(rect, Id::unique("gterm-canvas"), Sense::CLICK | Sense::DRAG);
 
         if response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let hit = self
-                    .frame_input_boxes
-                    .iter()
-                    .find(|(_, r)| r.contains(pos))
-                    .map(|(id, _)| *id);
-                if let Some(id) = hit {
-                    // Menu opens below-right of the click so it never sits
-                    // on top of the box it belongs to.
-                    self.block_menu = Some((id, pos + Vec2::new(6.0, m.height + 4.0)));
-                    return;
+            // A click on the open menu's area must not reach the canvas:
+            // check whether the pointer is over a higher-layer widget first.
+            let over_menu = ctx.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .map(|p| {
+                        ctx.layer_id_at(p)
+                            .map(|l| l.order == Order::Tooltip)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            });
+            if !over_menu {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let hit = self
+                        .frame_block_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(pos))
+                        .map(|(id, _)| *id);
+                    if let Some(id) = hit {
+                        // Menu opens below-right of the click so it never
+                        // sits on top of the block it belongs to.
+                        self.block_menu = Some((id, pos + Vec2::new(6.0, m.height + 4.0)));
+                        return;
+                    }
                 }
+                self.block_menu = None;
+                self.selection = None;
             }
-            self.block_menu = None;
-            self.selection = None;
         }
 
         if response.drag_started() {
@@ -937,11 +955,4 @@ fn format_duration(d: std::time::Duration) -> String {
     } else {
         format!("{}:{:02}", ms / 60_000, (ms % 60_000) / 1000)
     }
-}
-
-/// Width consumed by the duration pill in the hover row.
-fn pill_offset(dur: &Option<String>, cw: f32) -> f32 {
-    dur.as_deref().map_or(0.0, |s| {
-        s.chars().count() as f32 * cw * 0.7 + 14.0 + 8.0
-    })
 }

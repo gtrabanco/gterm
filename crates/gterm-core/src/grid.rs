@@ -189,15 +189,37 @@ impl Grid {
         }
         match rows.cmp(&self.screen.len()) {
             std::cmp::Ordering::Greater => {
-                while self.screen.len() < rows {
-                    self.screen.insert(0, Line::blank(cols));
+                // Keep the cursor glued to its content: if the cursor lives
+                // in the bottom half, insert blanks on top and shift the
+                // cursor down; otherwise append blanks at the bottom.
+                let k = rows - self.screen.len();
+                if self.cursor.row >= self.screen.len() / 2 {
+                    while self.screen.len() < rows {
+                        self.screen.insert(0, Line::blank(cols));
+                    }
+                    self.cursor.row += k;
+                } else {
+                    while self.screen.len() < rows {
+                        self.screen.push(Line::blank(cols));
+                    }
                 }
             }
             std::cmp::Ordering::Less => {
-                while self.screen.len() > rows {
+                let k = self.screen.len() - rows;
+                // Lines strictly below the cursor are dropped; the rest come
+                // off the top into scrollback, cursor moving up with its
+                // content.
+                let below = self.screen.len() - 1 - self.cursor.row;
+                let from_below = k.min(below);
+                for _ in 0..from_below {
+                    self.screen.pop();
+                }
+                let from_top = k - from_below;
+                for _ in 0..from_top {
                     let l = self.screen.remove(0);
                     self.push_scrollback(l);
                 }
+                self.cursor.row = self.cursor.row.saturating_sub(from_top);
             }
             std::cmp::Ordering::Equal => {}
         }

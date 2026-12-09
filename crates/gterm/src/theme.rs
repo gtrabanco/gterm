@@ -9,11 +9,10 @@ pub struct Theme {
     pub fg: Color32,
     pub cursor: Color32,
     pub selection: Color32,
-    /// Warp-style input box: slightly lighter than the terminal bg.
-    pub block_input_bg: Color32,
-    pub block_input_bg_hover: Color32,
+    /// Warp-style full-block tint while hovered.
+    pub block_hover: Color32,
     pub block_header_fg: Color32,
-    /// Translucent pill for hover badges (duration).
+    /// Translucent pill for the hover duration.
     pub pill_bg: Color32,
     pub ok: Color32,
     pub err: Color32,
@@ -45,8 +44,8 @@ impl Default for Theme {
             fg: Color32::from_rgb(0xdc, 0xdc, 0xdc),
             cursor: Color32::from_rgb(0xf2, 0xf2, 0xf2),
             selection: Color32::from_rgba_premultiplied(0x61, 0xaf, 0xef, 0x50),
-            block_input_bg: Color32::from_rgba_premultiplied(0x1b, 0x1b, 0x22, 0xff),
-            block_input_bg_hover: Color32::from_rgba_premultiplied(0x23, 0x23, 0x2c, 0xff),
+            // Like Warp's selected block: desaturated blue-gray wash.
+            block_hover: Color32::from_rgba_premultiplied(0x2c, 0x38, 0x44, 0x8c),
             block_header_fg: Color32::from_rgb(0xa8, 0xa8, 0xba),
             pill_bg: Color32::from_rgba_premultiplied(0x2a, 0x2a, 0x33, 0xe6),
             ok: Color32::from_rgb(0x98, 0xc3, 0x79),

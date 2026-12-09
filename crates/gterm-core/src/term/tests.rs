@@ -172,3 +172,44 @@ fn resize_refits_lines() {
     let g = t.grid();
     assert_eq!(g.line(g.last_abs() - 1).unwrap().text(), "0123456789");
 }
+
+#[test]
+fn resize_keeps_cursor_glued_to_content() {
+    // Fill 3 rows, cursor on the last one, then grow the screen: the cursor
+    // must move down with its content so the shell keeps writing in place.
+    let mut t = Term::new(10, 3, 100);
+    feed(&mut t, "aaa\r\nbbb\r\nccc");
+    let before = t.grid().cursor();
+    assert_eq!(screen_text(&t), ["aaa", "bbb", "ccc"]);
+    t.resize(10, 6);
+    let rows: Vec<String> = (0..6)
+        .map(|i| {
+            let g = t.grid();
+            let abs = g.total_lines() - 6 + i;
+            g.line(abs).unwrap().text().to_string()
+        })
+        .collect();
+    assert_eq!(rows, ["", "", "", "aaa", "bbb", "ccc"]);
+    let after = t.grid().cursor();
+    assert_eq!(after.row, before.row + 3);
+    assert_eq!(after.col, before.col);
+
+    // Shrink back: lines below the cursor are dropped first, cursor stays on
+    // its content.
+    t.resize(10, 3);
+    assert_eq!(screen_text(&t), ["aaa", "bbb", "ccc"]);
+    assert_eq!(t.grid().cursor().row, 2);
+}
+
+#[test]
+fn resize_grow_top_half_appends_bottom() {
+    // Cursor in the top half: blanks are appended at the bottom and the
+    // cursor does not move.
+    let mut t = Term::new(10, 4, 100);
+    feed(&mut t, "\x1b[1;1Htop");
+    let before = t.grid().cursor();
+    t.resize(10, 6);
+    let g = t.grid();
+    assert_eq!(g.line(g.total_lines() - 6).unwrap().text(), "top");
+    assert_eq!(g.cursor(), before);
+}
