@@ -302,8 +302,14 @@ impl GtermApp {
 
         if grid.cursor_visible() && self.scroll == 0 {
             let c = grid.cursor();
-            let row = (grid.total_lines().saturating_sub(first + c.row as u64 + 1)).min(rows as u64 - 1);
-            let y = rect.min.y + row as f32 * m.height;
+            // Viewport row of the cursor: rows shown above the cursor's
+            // screen row are the (total - rows - first) scrolled-in lines.
+            let vrow = grid
+                .total_lines()
+                .saturating_sub(rows as u64 + first)
+                + c.row as u64;
+            let vrow = vrow.min(rows as u64 - 1);
+            let y = rect.min.y + vrow as f32 * m.height;
             let x = rect.min.x + c.col as f32 * m.width;
             let blink_on = (ctx.input(|i| i.time) * 2.0) as usize % 2 == 0;
             if blink_on {
