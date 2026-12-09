@@ -1,28 +1,33 @@
 //! The gterm app: Warp-style chrome (top bar, sidebar, block view, pinned
 //! input card), tabs over independent PTY/SSH sessions, file viewer.
 //!
-//! `logic()` drains background channels (PTY/SSH bytes) before each paint;
-//! `ui()` renders everything from session state. No blocking I/O happens on
-//! the UI thread (invariant #4), apart from tiny fs reads for the viewer.
+//! `logic()` drains background channels before each paint; `ui()` renders
+//! from session state. No blocking I/O happens on the UI thread and no
+//! reference is held across mutations: draws collect *intents* (writes,
+//! state changes) that are applied after the draw borrows end.
 
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2,
     ViewportCommand,
 };
 
-use gterm_core::{BlockSpan, LayoutMetrics, MouseMode};
+use gterm_core::{BlockSpan, Layout, LayoutMetrics, MouseMode};
 use gterm_ssh::SshOp;
 
 use crate::session::{Session, SessionKind};
+use crate::ui::fileview::SessionView;
+
 use crate::theme::{self, GlyphMetrics, Theme};
 use crate::ui::{blocks, chips, fileview, find, icons, input, menu, raw, sidebar, toast, topbar};
 
 const FILEVIEW_W: f32 = 320.0;
 const CHIPS_H: f32 = 34.0;
 const SCROLL_EPS: f32 = 0.5;
+/// Max scrollback remembered per app for history (autosuggestions).
+const HISTORY_CAP: usize = 200;
 
 enum MenuState {
     Block { id: u64, pos: Pos2 },
@@ -37,10 +42,8 @@ pub struct GtermApp {
     sessions: Vec<Session>,
     active: usize,
     next_session_id: u64,
-    /// Recent executed commands across sessions (autosuggestions, ⌘S).
     history: Vec<String>,
     sidebar_open: bool,
-    /// Sidebar tab-search text.
     tab_query: String,
     file_viewer: fileview::FileViewer,
     find: find::FindState,
@@ -51,25 +54,19 @@ pub struct GtermApp {
     shell_info_rx: Option<Receiver<String>>,
     user_at_host: String,
     user_initials: String,
-    /// Hidden focused field that keeps macOS IME alive (dead keys).
     ime_buffer: String,
     ime_host: Option<Id>,
     hover_pos: Option<Pos2>,
     last_title: String,
-    /// Mouse button currently held inside the terminal (SGR drag reports).
     mouse_down: Option<u8>,
     window_dragging: bool,
-    /// One-frame grace so the click that opened a menu doesn't close it.
-    menu_opened_this_frame: bool,
-    /// egui context handle for actions triggered outside ui().
     ctx_handle: Option<egui::Context>,
-    /// Focus request for the next frame (⌘F focusing the search).
     pending_focus: Option<Id>,
-    /// Blocks viewport height last frame (scroll math).
     last_blocks_h: f32,
-    /// Timestamps of recent auto-respawns (runaway shell guard).
-    respawn_times: Vec<std::time::Instant>,
+    respawn_times: Vec<Instant>,
     frame_no: usize,
+    /// One-frame grace so the click that opens a menu doesn't close it.
+    menu_opened_this_frame: bool,
 }
 
 impl GtermApp {
@@ -114,12 +111,12 @@ impl GtermApp {
             last_title: String::new(),
             mouse_down: None,
             window_dragging: false,
-            menu_opened_this_frame: false,
             ctx_handle: None,
             pending_focus: None,
             last_blocks_h: 300.0,
             respawn_times: Vec::new(),
             frame_no: 0,
+            menu_opened_this_frame: false,
         };
         app.open_local_tab();
         if debug_enabled() {
@@ -139,13 +136,11 @@ impl GtermApp {
     fn open_local_tab(&mut self) {
         let id = self.next_session_id;
         self.next_session_id += 1;
-        let (cols, rows) = (110u16, 34u16);
-        match Session::new_local(&self.config, id, cols, rows, &self.user_at_host) {
+        match Session::new_local(&self.config, id, 110, 34, &self.user_at_host) {
             Ok(s) => {
                 self.sessions.push(s);
                 self.active = self.sessions.len() - 1;
-                let shell = self.config.shell.clone();
-                self.start_shell_info_job(&shell);
+                self.start_shell_info_job(&self.config.shell.clone());
             }
             Err(e) => self.toasts.push(format!("cannot start shell: {e}")),
         }
@@ -231,7 +226,7 @@ impl GtermApp {
             for cmd in s.drain() {
                 self.history.retain(|h| h != &cmd);
                 self.history.insert(0, cmd);
-                if self.history.len() > 200 {
+                if self.history.len() > HISTORY_CAP {
                     self.history.pop();
                 }
             }
@@ -245,18 +240,11 @@ impl GtermApp {
                 dead.push(i);
             }
         }
-        // Auto-close dead sessions; guard against a spawn/die loop when a
-        // shell refuses to stay up (broken rc, exec in .zshrc, ...).
         if !dead.is_empty() {
-            let now = std::time::Instant::now();
+            // Guard against a spawn/die loop (broken rc, exec in .zshrc...).
+            let now = Instant::now();
             self.respawn_times
                 .retain(|t| now.duration_since(*t) < Duration::from_secs(10));
-            for s in &self.sessions {
-                if s.opened_at.elapsed() > Duration::from_secs(5) {
-                    self.respawn_times.clear();
-                    break;
-                }
-            }
             let allow = self.respawn_times.len() < 4;
             for i in dead.into_iter().rev() {
                 self.toasts.push("session ended".to_string());
@@ -270,6 +258,7 @@ impl GtermApp {
                 self.toasts
                     .push("shell keeps exiting — stopped respawning".to_string());
             }
+            changed = true;
         }
         changed
     }
@@ -277,7 +266,7 @@ impl GtermApp {
 
 impl eframe::App for GtermApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let changed = self.drain();
         if changed {
             ctx.request_repaint();
@@ -286,15 +275,16 @@ impl eframe::App for GtermApp {
             let dt = t0.elapsed();
             if dt > Duration::from_millis(250) {
                 eprintln!(
-                    "[gterm] SLOW drain {:?} (queue {:?})",
-                    dt,
-                    self.sessions.iter().map(|s| s.pipe_queued()).collect::<Vec<_>>()
+                    "[gterm] SLOW drain {dt:?} (queue {:?})",
+                    self.sessions
+                        .iter()
+                        .map(|s| s.pipe_queued())
+                        .collect::<Vec<_>>()
                 );
             }
         }
-        // Adaptive heartbeat: an idle terminal needs no more than a few
-        // frames per second (cursor blink); active output / running blocks
-        // / toasts want the fast cadence.
+        // Adaptive heartbeat: idle terminal blinks the cursor slowly; active
+        // output, running blocks, toasts and the find field want speed.
         let busy = !self.toasts.is_empty()
             || self.find.open
             || self
@@ -305,7 +295,7 @@ impl eframe::App for GtermApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let ctx = ui.ctx().clone();
         self.ctx_handle = Some(ctx.clone());
         self.hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -313,10 +303,10 @@ impl eframe::App for GtermApp {
 
         self.top_bar_ui(ui, &ctx);
         if self.sidebar_open {
-            self.sidebar_ui(ui, &ctx);
+            self.sidebar_ui(ui);
         }
         if self.file_viewer.open {
-            self.file_view_ui(ui, &ctx);
+            self.file_view_ui(ui);
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(self.theme.bg))
@@ -328,7 +318,6 @@ impl eframe::App for GtermApp {
         self.overlays_ui(&ctx);
         self.render_ime_host(ui, &ctx);
 
-        // Window title follows the active session.
         let title = self
             .sessions
             .get(self.active)
@@ -342,8 +331,6 @@ impl eframe::App for GtermApp {
         if debug_enabled() {
             self.frame_no += 1;
             let dt = t0.elapsed();
-            // Startup frames, sampled frames, and ANY slow frame get logged:
-            // a freeze between samples must leave a trace.
             let sampled = self.frame_no == 1
                 || self.frame_no <= 10
                 || self.frame_no % 60 == 0;
@@ -356,7 +343,7 @@ impl eframe::App for GtermApp {
                     .map(|s| s.tracker.blocks().len())
                     .collect();
                 eprintln!(
-                    "[gterm] frame {} took {:.2?}ms; queues {:?}; blocks {:?}{}",
+                    "[gterm] frame {} took {:.2}ms; queues {:?}; blocks {:?}{}",
                     self.frame_no,
                     dt.as_secs_f64() * 1000.0,
                     queues,
@@ -368,9 +355,8 @@ impl eframe::App for GtermApp {
     }
 }
 
-/// GTERM_DEBUG=1 prints startup, the first 10 frames, every 60th frame, any
-/// slow (>100ms) frame, and slow (>250ms) drains to stderr. Redirect with
-/// `2>gterm.log`.
+/// GTERM_DEBUG=1 prints startup, the first 10 frames, every 60th frame and
+/// any slow (>100ms) frame to stderr. Redirect with `2>gterm.log`.
 fn debug_enabled() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("GTERM_DEBUG").is_some())
@@ -393,8 +379,7 @@ impl GtermApp {
             .exact_size(topbar::TOPBAR_H)
             .frame(egui::Frame::NONE.fill(theme.panel))
             .show(ui, |ui| {
-                // Register the drag region first so buttons (registered
-                // later) win hit-testing on top of it.
+                // Register the drag region first so buttons hit-test on top.
                 let bar = ui.max_rect();
                 let drag = ui.interact(bar, Id::unique("topbar-drag"), Sense::click_and_drag());
 
@@ -420,7 +405,6 @@ impl GtermApp {
                     self.find.block_scope = None;
                 }
 
-                // Window dragging on empty bar space; double click maximizes.
                 if drag.dragged() && !self.window_dragging && drag.drag_delta().length() > 3.0 {
                     self.window_dragging = true;
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -474,20 +458,35 @@ impl GtermApp {
             });
     }
 
-    fn sidebar_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn sidebar_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme.clone();
         let font_size = self.config.font_size;
+        let active = self.active;
+        // Snapshot titles/cwds/git for the card list: draw borrows nothing
+        // from self.sessions.
+        let cards: Vec<sidebar::TabCard> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sidebar::TabCard {
+                index: i,
+                title: s.title(),
+                cwd: s.cwd.clone(),
+                branch: s
+                    .last_git
+                    .as_ref()
+                    .map(|g| (g.branch.clone(), g.dirty)),
+            })
+            .collect();
         egui::Panel::left("gterm-sidebar")
             .exact_size(sidebar::SIDEBAR_W)
             .frame(egui::Frame::NONE.fill(theme.panel))
             .resizable(false)
             .show(ui, |ui| {
-                let sessions_ptr = &self.sessions as *const Vec<Session>;
-                let active = self.active;
                 let mut query = self.tab_query.clone();
-                // SAFETY: sessions is only read during the draw.
-                let hits =
-                    sidebar::draw_sidebar(ui, unsafe { &*sessions_ptr }, active, &mut query, &theme, font_size);
+                let hits = sidebar::draw_sidebar_cards(
+                    ui, &cards, active, &mut query, &theme, font_size,
+                );
                 self.tab_query = query;
                 ui.painter().line_segment(
                     [ui.max_rect().right_top(), ui.max_rect().right_bottom()],
@@ -507,19 +506,25 @@ impl GtermApp {
             });
     }
 
-    fn file_view_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn file_view_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme.clone();
         let font_size = self.config.font_size;
+        let view = self
+            .sessions
+            .get(self.active)
+            .map(SessionView::of)
+            .unwrap_or(SessionView {
+                kind: SessionKind::Local,
+                cwd: String::new(),
+            });
+        let viewer_state = &mut self.file_viewer;
         egui::Panel::right("gterm-fileview")
             .exact_size(FILEVIEW_W)
             .frame(egui::Frame::NONE.fill(theme.panel))
             .resizable(false)
             .show(ui, |ui| {
-                self.file_viewer.sync_root(self.sessions.get(self.active).unwrap());
-                let Some(session) = self.sessions.get(self.active) else { return };
-                let session_ptr = session as *const Session;
-                // SAFETY: read-only during the draw.
-                fileview::draw_panel(ui, &mut self.file_viewer, unsafe { &*session_ptr }, &theme, font_size);
+                viewer_state.sync_root(&view);
+                fileview::draw_panel(ui, viewer_state, &view, &theme, font_size);
                 ui.painter().line_segment(
                     [ui.max_rect().left_top(), ui.max_rect().left_bottom()],
                     Stroke::new(1.0, theme.border),
@@ -544,7 +549,7 @@ impl GtermApp {
     fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.toasts.prune();
         let central = ui.max_rect();
-        let Some(session) = self.sessions.get(self.active) else {
+        let Some(active) = self.sessions.get(self.active).map(|_| self.active) else {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new("No open session — press ⌘T for a new tab")
@@ -553,28 +558,26 @@ impl GtermApp {
             });
             return;
         };
+        let alt = self.sessions[active].alt_screen;
+        let (cols, rows) = self.grid_geometry(central, alt);
 
-        // Resize the grid to the current geometry.
-        let (cols, rows) = self.grid_geometry(central, session.alt_screen);
+        // Resize BEFORE drawing geometry-dependent state.
         let needs_resize = {
-            let g = session.term.grid();
+            let g = self.sessions[active].term.grid();
             (g.cols(), g.rows()) != (cols as usize, rows as usize)
         };
         if needs_resize {
-            if let Some(s) = self.sessions.get_mut(self.active) {
-                s.term.resize(cols as usize, rows as usize);
-                s.resize_pty(cols, rows);
-            }
+            let s = &mut self.sessions[active];
+            s.term.resize(cols as usize, rows as usize);
+            s.resize_pty(cols, rows);
         }
 
-        let session_ptr = self.sessions.get(self.active).unwrap() as *const Session;
-        // SAFETY: the draw takes &Session only; mutations happen after.
-        let session: &Session = unsafe { &*session_ptr };
-
-        if session.alt_screen {
-            self.raw_ui(ui, ctx, central, session);
+        // Live frame draw. Mutations to other fields are fine here; session
+        // updates only happen via methods that re-borrow afterwards.
+        if alt {
+            self.raw_ui(ui, ctx, central);
         } else {
-            self.block_ui(ui, ctx, central, session);
+            self.block_ui(ui, ctx, central);
         }
 
         toast::draw(
@@ -603,7 +606,8 @@ impl GtermApp {
         )
     }
 
-    fn raw_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, central: Rect, session: &Session) {
+    fn raw_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, central: Rect) {
+        let Some(session) = self.sessions.get(self.active) else { return };
         let m = self.metrics;
         let theme = self.theme.clone();
         let anim = ctx.input(|i| i.time);
@@ -639,7 +643,6 @@ impl GtermApp {
                     }
                 }
             }
-            // Wheel reports.
             if self.hover_pos.is_some_and(|p| central.contains(p)) {
                 let deltas: Vec<f32> = ctx.input(|i| {
                     i.events
@@ -666,79 +669,90 @@ impl GtermApp {
     }
 
     /// The Warp-style block view: chips row, block cards, pinned input card.
-    fn block_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        central: Rect,
-        session: &Session,
-    ) {
+    fn block_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, central: Rect) {
         let m = self.metrics;
         let theme = self.theme.clone();
         let lm = self.block_layout_metrics();
         let font_size = self.config.font_size;
         let anim = ctx.input(|i| i.time);
+        let session_active = self.active;
 
-        // Chips row.
-        let chips_rect = Rect::from_min_max(
-            central.left_top(),
-            Pos2::new(central.right(), central.top() + CHIPS_H),
-        );
-        chips::draw_chips(
-            ui.painter(),
-            chips_rect,
-            session,
-            &theme,
-            font_size,
-            self.find.filter && !self.find.query.is_empty(),
-        );
+        // ---- drawing phase: one immutable borrow, ends at the block end ---
+        let (chips_done, layout, scroll, blocks_rect, hits, input_rect) = {
+            let Some(session) = self.sessions.get(session_active) else { return };
 
-        // Blocks viewport (input card pinned below).
-        let input_h = input::card_height(session, &m);
-        let blocks_bottom = if input_h > 0.0 {
-            central.bottom() - input_h - 10.0
-        } else {
-            central.bottom()
+            let chips_rect = Rect::from_min_max(
+                central.left_top(),
+                Pos2::new(central.right(), central.top() + CHIPS_H),
+            );
+            chips::draw_chips(
+                ui.painter(),
+                chips_rect,
+                session,
+                &theme,
+                font_size,
+                self.find.filter && !self.find.query.is_empty(),
+            );
+
+            let input_h = input::card_height(session, &m);
+            let blocks_bottom = if input_h > 0.0 {
+                central.bottom() - input_h - 10.0
+            } else {
+                central.bottom()
+            };
+            let blocks_rect = Rect::from_min_max(
+                Pos2::new(central.left(), central.top() + CHIPS_H),
+                Pos2::new(central.right(), blocks_bottom.max(central.top() + CHIPS_H)),
+            );
+
+            let spans = self.render_spans(session);
+            let layout = Layout::build(&spans, session.term.grid().first_abs(), lm);
+            let max_scroll =
+                (layout.total_height() - blocks_rect.height() + SCROLL_EPS).max(0.0);
+            let scroll = session.scroll.clamp(0.0, max_scroll);
+            let selected = session.selection_blocks;
+            let text_sel = session.selection;
+            let find_query = if self.find.open && !self.find.query.is_empty() {
+                Some(self.find.query.as_str())
+            } else {
+                None
+            };
+
+            let hits = blocks::draw_blocks(
+                ui.painter(),
+                blocks_rect,
+                session,
+                &layout,
+                scroll,
+                &m,
+                &theme,
+                font_size,
+                selected,
+                find_query,
+                text_sel,
+                self.hover_pos,
+                anim,
+            );
+
+            let suggestion = self.suggestion_for(session);
+            let input_card = input::draw_input(
+                ui.painter(),
+                central,
+                session,
+                &m,
+                &theme,
+                font_size,
+                suggestion.as_deref(),
+                anim,
+            );
+            let input_rect = input_card.as_ref().map(|c| c.rect);
+
+            ((), layout, scroll, blocks_rect, hits, input_rect)
         };
-        let blocks_rect = Rect::from_min_max(
-            Pos2::new(central.left(), central.top() + CHIPS_H),
-            Pos2::new(central.right(), blocks_bottom.max(central.top() + CHIPS_H)),
-        );
-
-        let spans = self.render_spans(session);
-        let layout = gterm_core::Layout::build(&spans, session.term.grid().first_abs(), lm);
-        let max_scroll = (layout.total_height() - blocks_rect.height() + SCROLL_EPS).max(0.0);
-        let scroll;
-        let selected;
-        if let Some(s) = self.sessions.get_mut(self.active) {
-            s.scroll = s.scroll.clamp(0.0, max_scroll);
-            scroll = s.scroll;
-            selected = s.selection_blocks;
-        } else {
-            scroll = 0.0;
-            selected = None;
-        }
-
-        let find_query = if self.find.open && !self.find.query.is_empty() {
-            Some(self.find.query.as_str())
-        } else {
-            None
-        };
-        let hits = blocks::draw_blocks(
-            ui.painter(),
-            blocks_rect,
-            session,
-            &layout,
-            scroll,
-            &m,
-            &theme,
-            font_size,
-            selected,
-            find_query,
-            session.selection,
-            self.hover_pos,
-            anim,
-        );
+        // ---- mutation phase: session borrows closed ----
+        self.last_blocks_h = blocks_rect.height();
+        self.sessions[session_active].scroll = scroll;
+        let _ = chips_done;
 
         // Scroll-to-bottom pill while scrolled up.
         if scroll > 1.0 {
@@ -758,40 +772,25 @@ impl GtermApp {
                 .interact(pill, Id::unique("scroll-bottom-pill"), Sense::click())
                 .clicked()
             {
-                if let Some(s) = self.sessions.get_mut(self.active) {
-                    s.scroll = 0.0;
-                }
+                self.sessions[session_active].scroll = 0.0;
             }
         }
 
-        let suggestion = self.suggestion_for(session);
-        let input_card = input::draw_input(
-            ui.painter(),
-            central,
-            session,
-            &m,
-            &theme,
-            font_size,
-            suggestion.as_deref(),
-            anim,
-        );
-        self.last_blocks_h = blocks_rect.height();
-
-        self.blocks_mouse(ui, ctx, blocks_rect, &layout, &hits, scroll, input_card.as_ref().map(|c| c.rect));
+        self.blocks_mouse(ui, ctx, blocks_rect, &layout, &hits, scroll, input_rect);
         self.blocks_wheel(ctx, blocks_rect, &layout);
     }
 
     fn render_spans(&self, session: &Session) -> Vec<BlockSpan> {
-        let blocks = session.tracker.blocks();
+        let blocks_list = session.tracker.blocks();
         let q = self.find.query.to_lowercase();
         if !(self.find.filter && !q.is_empty()) {
-            return blocks
+            return blocks_list
                 .iter()
                 .map(|b| (b.id, b.start_abs, b.end_abs))
                 .collect();
         }
         let grid = session.term.grid();
-        blocks
+        blocks_list
             .iter()
             .filter(|b| {
                 let text = b
@@ -837,7 +836,7 @@ impl GtermApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         blocks_rect: Rect,
-        layout: &gterm_core::Layout,
+        layout: &Layout,
         hits: &blocks::BlockHits,
         scroll: f32,
         input_rect: Option<Rect>,
@@ -869,7 +868,7 @@ impl GtermApp {
         }
         for (id, r) in &hits.jump_buttons {
             if ui.interact(*r, Id::unique(("jump-btn", *id)), Sense::click()).clicked() {
-                self.scroll_to_block(*id, true, blocks_rect.height());
+                self.scroll_to_block(*id, true, self.last_blocks_h.max(120.0));
             }
         }
 
@@ -882,13 +881,11 @@ impl GtermApp {
             let hit = pos
                 .and_then(|p| hits.cards.iter().find(|(_, r)| r.contains(p)))
                 .map(|(id, _)| *id);
-            if let Some(id) = hit {
-                if let Some(s) = self.sessions.get_mut(self.active) {
-                    s.selection_blocks = Some(id);
+            if let Some(s) = self.sessions.get_mut(self.active) {
+                s.selection_blocks = hit;
+                if hit.is_none() {
+                    s.selection = None;
                 }
-            } else if let Some(s) = self.sessions.get_mut(self.active) {
-                s.selection_blocks = None;
-                s.selection = None;
             }
         }
         if canvas.drag_started() && !over_popup {
@@ -940,7 +937,6 @@ impl GtermApp {
         }
         if let Some((id, pos)) = menu_at {
             self.menu = Some(MenuState::Block { id, pos });
-            // The opening click must not close the menu the same frame.
             self.menu_opened_this_frame = true;
         }
     }
@@ -950,12 +946,13 @@ impl GtermApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         blocks_rect: Rect,
-        layout: &gterm_core::Layout,
+        layout: &Layout,
         scroll: f32,
     ) {
         let Some(session) = self.sessions.get(self.active) else { return };
         let m = self.metrics;
         let lm = self.block_layout_metrics();
+        let sgr = session.term.grid().sgr_mouse();
         let first_screen = session
             .term
             .grid()
@@ -1001,12 +998,13 @@ impl GtermApp {
                 }
             }
         }
+        let _ = sgr;
         for bytes in reports {
             self.send_to_active(&bytes);
         }
     }
 
-    fn blocks_wheel(&mut self, ctx: &egui::Context, blocks_rect: Rect, _layout: &gterm_core::Layout) {
+    fn blocks_wheel(&mut self, ctx: &egui::Context, blocks_rect: Rect, _layout: &Layout) {
         let Some(hover) = self.hover_pos else { return };
         if !blocks_rect.contains(hover) || menu::pointer_over_menu(ctx) {
             return;
@@ -1033,14 +1031,16 @@ impl GtermApp {
         }
     }
 
-    /// Bring a block's top/bottom edge into view. Scroll is the offset from
-    /// the content bottom, so content y at viewport top is total_h - H - s.
     fn scroll_to_block(&mut self, id: u64, bottom_edge: bool, viewport_h: f32) {
         let Some(session) = self.sessions.get(self.active) else { return };
         let lm = self.block_layout_metrics();
         let layout = session.layout(lm);
-        let Some(seg) = layout.segments().iter().find(|s| s.id == id) else { return };
-        let y = if bottom_edge { seg.bottom } else { seg.top };
+        let y = match layout.segments().iter().find(|s| s.id == id) {
+            Some(seg) => {
+                if bottom_edge { seg.bottom } else { seg.top }
+            }
+            None => return,
+        };
         let scroll = (layout.total_height() - y - viewport_h).max(0.0);
         if let Some(s) = self.sessions.get_mut(self.active) {
             s.scroll = scroll;
@@ -1065,7 +1065,6 @@ impl GtermApp {
         let theme = self.theme.clone();
         let font_size = self.config.font_size;
 
-        // Find dropdown under the top-bar search.
         if self.find.open && !self.find.query.is_empty() {
             let search_rect = Rect::from_center_size(
                 Pos2::new(ctx.viewport_rect().center().x, topbar::TOPBAR_H * 0.5),
@@ -1091,7 +1090,6 @@ impl GtermApp {
             }
         }
 
-        // Popup menus.
         let state = self.menu.take();
         if let Some(state) = state {
             let opening = self.menu_opened_this_frame;
@@ -1107,9 +1105,6 @@ impl GtermApp {
                     self.handle_menu_action(action, block_id);
                 }
                 None => {
-                    // Keep open unless the user clicked elsewhere / pressed
-                    // Esc. The frame that opened the menu still carries the
-                    // opening click, hence the grace flag.
                     let clicked_outside = ctx.input(|i| {
                         i.pointer.primary_clicked() || i.pointer.secondary_clicked()
                     }) && !menu::pointer_over_menu(ctx);
@@ -1121,7 +1116,6 @@ impl GtermApp {
             }
         }
 
-        // SSH connect dialog.
         if self.ssh_dialog_open {
             let mut open = true;
             egui::Window::new("Connect SSH")
@@ -1188,7 +1182,7 @@ impl GtermApp {
                 let lm = self.block_layout_metrics();
                 let layout = session.layout(lm);
                 if let Some(y) = layout.y_of_line(hit.line_abs) {
-                    let viewport_h = self.blocks_viewport_h();
+                    let viewport_h = self.last_blocks_h.max(120.0);
                     let s = layout.total_height() - y - viewport_h * 0.4;
                     if let Some(s2) = self.sessions.get_mut(self.active) {
                         s2.scroll = s.max(0.0);
@@ -1204,10 +1198,6 @@ impl GtermApp {
                 self.active = i;
             }
         }
-    }
-
-    fn blocks_viewport_h(&self) -> f32 {
-        self.last_blocks_h.max(120.0)
     }
 
     fn handle_menu_action(&mut self, action: menu::MenuAction, block_id: Option<u64>) {
@@ -1251,18 +1241,34 @@ impl GtermApp {
 
     fn handle_block_action(&mut self, action: menu::MenuAction, id: u64) {
         use menu::MenuAction as A;
-        let Some(session) = self.sessions.get(self.active) else { return };
-        let Some(block) = session.block_by_id(id) else { return };
-        let ctx = self.ctx_handle.clone();
-        let _ = ctx;
+        let (text, cmd, cwd, git_branch, ssh_kind) = {
+            let Some(session) = self.sessions.get(self.active) else { return };
+            let Some(block) = session.block_by_id(id) else { return };
+            (
+                block.text.clone().unwrap_or_default(),
+                block.command.clone(),
+                block.cwd.clone(),
+                block.git.clone(),
+                session.kind == SessionKind::Ssh,
+            )
+        };
         match action {
             A::CopyAll => {
-                let text = block.text.clone().unwrap_or_default();
-                self.copy_text(text, "copied block");
+                if text.is_empty() {
+                    self.toasts.push("nothing to copy".to_string());
+                } else {
+                    self.copy_text(text, "copied block");
+                }
             }
-            A::CopyCommand => self.copy_text(block.command.clone(), "copied command"),
+            A::CopyCommand => {
+                if cmd.trim().is_empty() {
+                    self.toasts.push("nothing to copy".to_string());
+                } else {
+                    self.copy_text(cmd.clone(), "copied command");
+                }
+            }
             A::CopyOutput => {
-                let out = block.output_text();
+                let out = self.output_text_of(id);
                 if out.is_empty() {
                     self.toasts.push("block has no output".to_string());
                 } else {
@@ -1274,48 +1280,42 @@ impl GtermApp {
                 self.copy_text(meta, "copied prompt");
             }
             A::CopyCwd => {
-                if let Some(cwd) = block.cwd.clone() {
-                    self.copy_text(cwd, "copied working directory");
-                } else if let Some(s) = self.sessions.get(self.active) {
-                    self.copy_text(s.cwd.clone(), "copied working directory");
+                if let Some(c) = cwd {
+                    self.copy_text(c, "copied working directory");
+                } else if let Some(session) = self.sessions.get(self.active) {
+                    self.copy_text(session.cwd.clone(), "copied working directory");
                 }
             }
             A::CopyBranch => {
-                if let Some(git) = block.git.clone() {
+                if let Some(git) = git_branch {
                     self.copy_text(git.branch, "copied git branch");
                 } else {
                     self.toasts.push("no git branch for this block".to_string());
                 }
             }
             A::Rerun => {
-                let cmd = block.command.clone();
                 if cmd.trim().is_empty() {
                     self.toasts.push("nothing to rerun".to_string());
-                    return;
-                }
-                if self.sessions.get(self.active).map(|s| s.kind) == Some(SessionKind::Ssh) {
+                } else if ssh_kind {
                     if let Some(s) = self.sessions.get(self.active) {
-                        s.send_ssh(SshOp::Exec(cmd));
+                        s.send_ssh(SshOp::Exec(cmd.clone()));
                     }
                 } else {
-                    self.send_to_active(format!("{cmd}\r").as_bytes());
+                    let line = format!("{cmd}\r");
+                    self.send_to_active(line.as_bytes());
                 }
             }
             A::ShareBlock => {
-                let out = block.output_text();
-                let md = format!("```bash\n{}\n```\n\n{}\n", block.command, out);
+                let out = self.output_text_of(id);
+                let md = format!("```bash\n{cmd}\n```\n\n{out}\n");
                 self.copy_text(md, "block shared as markdown");
             }
             A::ShareSession => {
                 let Some(session) = self.sessions.get(self.active) else { return };
                 let mut md = String::new();
                 for b in session.tracker.blocks().iter().rev().take(50).rev() {
-                    md.push_str(&format!(
-                        "## {}\n```bash\n{}\n```\n\n{}\n\n",
-                        b.command,
-                        b.command,
-                        b.output_text()
-                    ));
+                    let out = b.output_text();
+                    md.push_str(&format!("## {}\n```bash\n{}\n```\n\n{out}\n\n", b.command, b.command));
                     if md.len() > 100_000 {
                         break;
                     }
@@ -1323,14 +1323,14 @@ impl GtermApp {
                 self.copy_text(md, "session shared as markdown");
             }
             A::SaveWorkflow => {
-                let cmd = block.command.trim().to_string();
+                let cmd = cmd.trim().to_string();
                 if cmd.is_empty() {
                     self.toasts.push("nothing to save".to_string());
-                    return;
-                }
-                match save_workflow(&cmd) {
-                    Ok(path) => self.toasts.push(format!("saved workflow → {path}")),
-                    Err(e) => self.toasts.push(format!("save failed: {e}")),
+                } else {
+                    match save_workflow(&cmd) {
+                        Ok(path) => self.toasts.push(format!("saved workflow → {path}")),
+                        Err(e) => self.toasts.push(format!("save failed: {e}")),
+                    }
                 }
             }
             A::FindInBlock => {
@@ -1356,10 +1356,18 @@ impl GtermApp {
                     }
                 }
             }
-            A::ScrollBlockTop => self.scroll_to_block(id, false, self.blocks_viewport_h()),
-            A::ScrollBlockBottom => self.scroll_to_block(id, true, self.blocks_viewport_h()),
+            A::ScrollBlockTop => self.scroll_to_block(id, false, self.last_blocks_h.max(120.0)),
+            A::ScrollBlockBottom => self.scroll_to_block(id, true, self.last_blocks_h.max(120.0)),
             _ => {}
         }
+    }
+
+    fn output_text_of(&self, id: u64) -> String {
+        self.sessions
+            .get(self.active)
+            .and_then(|s| s.block_by_id(id))
+            .map(|b| b.output_text())
+            .unwrap_or_default()
     }
 
     fn prompt_meta_text(&self, id: u64) -> String {
@@ -1424,21 +1432,16 @@ fn save_workflow(cmd: &str) -> Result<String, String> {
 
 impl GtermApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // Overlay focus wins.
         let search_focused = ctx.memory(|m| {
             m.has_focus(Id::unique("topbar-search")) || m.has_focus(Id::unique("sidebar-search"))
         });
         let dialog_open = self.ssh_dialog_open;
         let menu_open = self.menu.is_some();
 
-        // Global shortcuts first.
         if self.global_shortcuts(ctx) {
             return;
         }
-        if search_focused || dialog_open {
-            return;
-        }
-        if menu_open {
+        if search_focused || dialog_open || menu_open {
             return;
         }
 
@@ -1446,9 +1449,6 @@ impl GtermApp {
         if session.kind == SessionKind::Ssh {
             self.ssh_editor_keys(ctx);
             return;
-        }
-        if session.mouse_mode() != MouseMode::Off {
-            // Keys still go to the app; only pointer is captured.
         }
 
         let mut bytes: Vec<u8> = Vec::new();
@@ -1460,7 +1460,8 @@ impl GtermApp {
         for ev in events {
             match ev {
                 egui::Event::Copy => {
-                    if let Some(s) = self.sessions.get(self.active) {
+                    let session = self.sessions.get(self.active);
+                    if let Some(s) = session {
                         if let Some((a, b)) = s.selection {
                             copy_text = s
                                 .term
@@ -1473,11 +1474,19 @@ impl GtermApp {
                     }
                 }
                 egui::Event::Paste(text) => {
-                    if let Some(s) = self.sessions.get(self.active) {
+                    let session = self.sessions.get(self.active);
+                    if let Some(s) = session {
                         if s.term.grid().bracketed_paste() {
                             bytes.extend_from_slice(format!("\x1b[200~{text}\x1b[201~").as_bytes());
                         } else {
                             bytes.extend_from_slice(text.as_bytes());
+                        }
+                    }
+                    if !bytes.is_empty() {
+                        self.send_to_active(&bytes);
+                        bytes.clear();
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            s.scroll = 0.0;
                         }
                     }
                 }
@@ -1506,12 +1515,12 @@ impl GtermApp {
                         Key::ArrowRight => {
                             // → accepts the ghost suggestion at end-of-line.
                             if modifiers.is_none() {
-                                if let Some(sug) = self.suggestion_for(
-                                    self.sessions.get(self.active).unwrap(),
-                                ) {
-                                    if self.cursor_at_line_end() {
-                                        accept_suggestion = Some(sug);
-                                        continue;
+                                if let Some(s) = self.sessions.get(self.active) {
+                                    if let Some(sug) = self.suggestion_for(s) {
+                                        if self.cursor_at_line_end() {
+                                            accept_suggestion = Some(sug);
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -1529,7 +1538,6 @@ impl GtermApp {
                                     bytes.push(b);
                                 }
                             } else if modifiers.alt && !cfg!(target_os = "macos") {
-                                // Linux/BSD: Alt+key = ESC prefix.
                                 if let Some(b) = alt_byte(key) {
                                     bytes.extend_from_slice(&[0x1b, b]);
                                 }
@@ -1576,7 +1584,7 @@ impl GtermApp {
     fn global_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
         let mut handled = false;
-        let mut jump_find: Option<bool> = None; // Some(true)=next, Some(false)=prev
+
         for ev in events {
             let egui::Event::Key {
                 key,
@@ -1602,35 +1610,33 @@ impl GtermApp {
             } else if cmd && matches!(key, Key::Q) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 handled = true;
-            } else if cmd && shift && alt && matches!(key, Key::C) {
-                // ⌥⇧⌘C: copy output (checked before ⌘⇧C).
-                let id = self.block_target();
-                if let Some(id) = id {
+            } else if cmd && alt && shift && matches!(key, Key::C) {
+                let target = self.block_target();
+                if let Some(id) = target {
                     self.handle_block_action(menu::MenuAction::CopyOutput, id);
                 }
                 handled = true;
             } else if cmd && shift && matches!(key, Key::C) {
-                // ⌘⇧C: copy command of selected/last block.
-                let id = self.block_target();
-                if let Some(id) = id {
+                let target = self.block_target();
+                if let Some(id) = target {
                     self.handle_block_action(menu::MenuAction::CopyCommand, id);
                 }
                 handled = true;
             } else if cmd && shift && matches!(key, Key::S) {
-                let id = self.block_target();
-                if let Some(id) = id {
+                let target = self.block_target();
+                if let Some(id) = target {
                     self.handle_block_action(menu::MenuAction::ShareBlock, id);
                 }
                 handled = true;
             } else if cmd && !shift && matches!(key, Key::S) {
-                let id = self.block_target();
-                if let Some(id) = id {
+                let target = self.block_target();
+                if let Some(id) = target {
                     self.handle_block_action(menu::MenuAction::SaveWorkflow, id);
                 }
                 handled = true;
             } else if cmd && matches!(key, Key::B) {
-                let id = self.block_target();
-                if let Some(id) = id {
+                let target = self.block_target();
+                if let Some(id) = target {
                     self.handle_block_action(menu::MenuAction::ToggleBookmark, id);
                 }
                 handled = true;
@@ -1652,7 +1658,7 @@ impl GtermApp {
             } else if cmd && matches!(key, Key::ArrowUp) {
                 if shift {
                     if let Some(id) = self.block_target() {
-                        self.scroll_to_block(id, false, self.blocks_viewport_h());
+                        self.scroll_to_block(id, false, self.last_blocks_h.max(120.0));
                     }
                 } else if let Some(s) = self.sessions.get_mut(self.active) {
                     s.scroll = f32::MAX; // clamped to max next frame
@@ -1661,14 +1667,13 @@ impl GtermApp {
             } else if cmd && matches!(key, Key::ArrowDown) {
                 if shift {
                     if let Some(id) = self.block_target() {
-                        self.scroll_to_block(id, true, self.blocks_viewport_h());
+                        self.scroll_to_block(id, true, self.last_blocks_h.max(120.0));
                     }
                 } else if let Some(s) = self.sessions.get_mut(self.active) {
                     s.scroll = 0.0;
                 }
                 handled = true;
             } else if cmd {
-                // ⌘1..⌘9 switch tabs.
                 let digit = match key {
                     Key::Num1 => Some(1),
                     Key::Num2 => Some(2),
@@ -1686,21 +1691,11 @@ impl GtermApp {
                     handled = true;
                 }
             } else if self.find.open && matches!(key, Key::Enter) && modifiers.shift {
-                let Some(session) = self.sessions.get(self.active) else { return handled };
-                self.find.ensure_computed(session);
-                let hit = self.find.prev().cloned();
-                if let Some(hit) = hit {
-                    self.apply_find_pick(find::FindPick::JumpBlock(hit.block_id));
-                }
+                self.find_jump_prev();
                 handled = true;
             } else if self.find.open && matches!(key, Key::Enter) {
-                jump_find = Some(true);
-                handled = true;
-            }
-        }
-        if let Some(next) = jump_find {
-            if next {
                 self.find_jump_next();
+                handled = true;
             }
         }
         handled
@@ -1717,6 +1712,15 @@ impl GtermApp {
         let Some(session) = self.sessions.get(self.active) else { return };
         self.find.ensure_computed(session);
         let hit = self.find.next().cloned();
+        if let Some(hit) = hit {
+            self.apply_find_pick(find::FindPick::JumpBlock(hit.block_id));
+        }
+    }
+
+    fn find_jump_prev(&mut self) {
+        let Some(session) = self.sessions.get(self.active) else { return };
+        self.find.ensure_computed(session);
+        let hit = self.find.prev().cloned();
         if let Some(hit) = hit {
             self.apply_find_pick(find::FindPick::JumpBlock(hit.block_id));
         }
@@ -1745,47 +1749,60 @@ impl GtermApp {
                 } => match key {
                     Key::Enter if !modifiers.shift => exec = true,
                     Key::Backspace => {
-                        let s = self.sessions.get_mut(self.active).unwrap();
-                        if s.ssh_cursor > 0 {
-                            let idx = s.ssh_char_index(s.ssh_cursor - 1);
-                            s.ssh_input.remove(idx);
-                            s.ssh_cursor -= 1;
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            if s.ssh_cursor > 0 {
+                                let idx = s.ssh_char_index(s.ssh_cursor - 1);
+                                s.ssh_input.remove(idx);
+                                s.ssh_cursor -= 1;
+                            }
                         }
                     }
                     Key::Delete => {
-                        let s = self.sessions.get_mut(self.active).unwrap();
-                        let n = s.ssh_input.chars().count();
-                        if s.ssh_cursor < n {
-                            let idx = s.ssh_char_index(s.ssh_cursor + 1);
-                            s.ssh_input.remove(idx);
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            let n = s.ssh_input.chars().count();
+                            if s.ssh_cursor < n {
+                                let idx = s.ssh_char_index(s.ssh_cursor + 1);
+                                s.ssh_input.remove(idx);
+                            }
                         }
                     }
                     Key::ArrowLeft => {
-                        let s = self.sessions.get_mut(self.active).unwrap();
-                        s.ssh_cursor = s.ssh_cursor.saturating_sub(1);
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            s.ssh_cursor = s.ssh_cursor.saturating_sub(1);
+                        }
                     }
                     Key::ArrowRight => {
-                        // Accept suggestion at end, else move.
-                        if let Some(sug) = self.suggestion_for(self.sessions.get(self.active).unwrap())
-                        {
-                            let n = self.sessions.get(self.active).unwrap().ssh_input.chars().count();
-                            if self.sessions.get(self.active).unwrap().ssh_cursor == n {
-                                self.sessions.get_mut(self.active).unwrap().ssh_input.push_str(&sug);
-                                let s = self.sessions.get_mut(self.active).unwrap();
-                                s.ssh_cursor = s.ssh_input.chars().count();
-                                continue;
+                        if let Some(s) = self.sessions.get(self.active) {
+                            let n = s.ssh_input.chars().count();
+                            if s.ssh_cursor == n {
+                                if let Some(sug) = self.suggestion_for(s) {
+                                    let idx = self
+                                        .sessions
+                                        .get_mut(self.active)
+                                        .unwrap()
+                                        .ssh_input
+                                        .len();
+                                    let s = self.sessions.get_mut(self.active).unwrap();
+                                    s.ssh_input.insert_str(idx, &sug);
+                                    s.ssh_cursor = s.ssh_input.chars().count();
+                                    continue;
+                                }
                             }
                         }
-                        let s = self.sessions.get_mut(self.active).unwrap();
-                        let n = s.ssh_input.chars().count();
-                        s.ssh_cursor = (s.ssh_cursor + 1).min(n);
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            let n = s.ssh_input.chars().count();
+                            s.ssh_cursor = (s.ssh_cursor + 1).min(n);
+                        }
                     }
                     Key::Home => {
-                        self.sessions.get_mut(self.active).unwrap().ssh_cursor = 0;
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            s.ssh_cursor = 0;
+                        }
                     }
                     Key::End => {
-                        let s = self.sessions.get_mut(self.active).unwrap();
-                        s.ssh_cursor = s.ssh_input.chars().count();
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            s.ssh_cursor = s.ssh_input.chars().count();
+                        }
                     }
                     Key::ArrowUp => {
                         self.ssh_history_step(-1);
@@ -1794,8 +1811,10 @@ impl GtermApp {
                         self.ssh_history_step(1);
                     }
                     Key::Escape => {
-                        self.sessions.get_mut(self.active).unwrap().ssh_input.clear();
-                        self.sessions.get_mut(self.active).unwrap().ssh_cursor = 0;
+                        if let Some(s) = self.sessions.get_mut(self.active) {
+                            s.ssh_input.clear();
+                            s.ssh_cursor = 0;
+                        }
                     }
                     _ => {}
                 },
@@ -1803,7 +1822,11 @@ impl GtermApp {
             }
         }
         if exec {
-            let cmd = self.sessions.get(self.active).unwrap().ssh_input.trim().to_string();
+            let cmd = self
+                .sessions
+                .get(self.active)
+                .map(|s| s.ssh_input.trim().to_string())
+                .unwrap_or_default();
             if !cmd.is_empty() {
                 self.history.retain(|h| h != &cmd);
                 self.history.insert(0, cmd.clone());
@@ -1811,19 +1834,21 @@ impl GtermApp {
                     s.send_ssh(SshOp::Exec(cmd));
                 }
             }
-            let s = self.sessions.get_mut(self.active).unwrap();
-            s.ssh_input.clear();
-            s.ssh_cursor = 0;
-            s.ssh_history_idx = None;
-            s.scroll = 0.0;
+            if let Some(s) = self.sessions.get_mut(self.active) {
+                s.ssh_input.clear();
+                s.ssh_cursor = 0;
+                s.ssh_history_idx = None;
+                s.scroll = 0.0;
+            }
         }
     }
 
     fn ssh_insert(&mut self, text: String) {
-        let Some(s) = self.sessions.get_mut(self.active) else { return };
-        let idx = s.ssh_char_index(s.ssh_cursor);
-        s.ssh_input.insert_str(idx, &text);
-        s.ssh_cursor += text.chars().count();
+        if let Some(s) = self.sessions.get_mut(self.active) {
+            let idx = s.ssh_char_index(s.ssh_cursor);
+            s.ssh_input.insert_str(idx, &text);
+            s.ssh_cursor += text.chars().count();
+        }
     }
 
     fn ssh_history_step(&mut self, dir: i32) {
@@ -1916,13 +1941,12 @@ impl GtermApp {
                     .collect()
             });
         for path in dropped {
-            if let Some(s) = self.sessions.get(self.active) {
-                if s.kind == SessionKind::Ssh {
-                    s.upload(&path.display().to_string());
-                    self.toasts.push("upload started".to_string());
-                } else if let Some(text) = path.to_str() {
-                    self.send_to_active(format!("{text:?} ").as_bytes());
-                }
+            let Some(s) = self.sessions.get(self.active) else { continue };
+            if s.kind == SessionKind::Ssh {
+                s.upload(&path.display().to_string());
+                self.toasts.push("upload started".to_string());
+            } else if let Some(text) = path.to_str() {
+                self.send_to_active(format!("{text:?} ").as_bytes());
             }
         }
     }

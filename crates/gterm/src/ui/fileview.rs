@@ -11,6 +11,22 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use crate::session::{Session, SessionKind};
+
+/// Read-only plain-data view of one session (no aliasing borrows).
+#[derive(Clone)]
+pub struct SessionView {
+    pub kind: SessionKind,
+    pub cwd: String,
+}
+
+impl SessionView {
+    pub fn of(session: &Session) -> Self {
+        Self {
+            kind: session.kind,
+            cwd: session.cwd.clone(),
+        }
+    }
+}
 use crate::theme::Theme;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -54,7 +70,7 @@ impl FileViewer {
     }
 
     /// Rebuild the tree when the session cwd changed.
-    pub fn sync_root(&mut self, session: &Session) {
+    pub fn sync_root(&mut self, session: &SessionView) {
         if session.kind != SessionKind::Local {
             return;
         }
@@ -197,7 +213,7 @@ pub fn open_preview(path: PathBuf) -> Preview {
 pub fn draw_panel(
     ui: &mut egui::Ui,
     viewer: &mut FileViewer,
-    session: &Session,
+    session: &SessionView,
     theme: &Theme,
     font_size: f32,
 ) {
