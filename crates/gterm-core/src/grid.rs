@@ -11,6 +11,26 @@ use std::collections::VecDeque;
 
 use crate::style::{Cell, CellContent, GitInfo, Style};
 
+/// Alternate-screen buffer (DECSET 1049/47/1047). Holds its own screen and
+/// cursor; scrollback does not grow while it is active.
+#[derive(Debug)]
+struct AltBuf {
+    screen: Vec<Line>,
+}
+
+/// Mouse tracking mode requested by the running application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseMode {
+    #[default]
+    Off,
+    /// 1000: report button presses and releases.
+    Button,
+    /// 1002: like Button plus motion while a button is held.
+    Drag,
+    /// 1003: report all motion.
+    Any,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cursor {
     pub col: usize,
@@ -99,6 +119,13 @@ pub struct Grid {
     /// Autowrap deferred: cursor landed on the last column and the next
     /// printable char must wrap first.
     pending_wrap: bool,
+    /// Alternate screen (vim, htop, less...) while `Some`.
+    alt: Option<AltBuf>,
+    /// Primary-buffer cursor parked here while the alt screen is active.
+    alt_saved_cursor: Option<Cursor>,
+    mouse_mode: MouseMode,
+    sgr_mouse: bool,
+    bracketed_paste: bool,
 }
 
 impl Grid {
@@ -119,6 +146,11 @@ impl Grid {
             cursor_visible: true,
             origin_mode: false,
             pending_wrap: false,
+            alt: None,
+            alt_saved_cursor: None,
+            mouse_mode: MouseMode::Off,
+            sgr_mouse: false,
+            bracketed_paste: false,
         }
     }
 
@@ -136,6 +168,81 @@ impl Grid {
 
     pub fn cursor_visible(&self) -> bool {
         self.cursor_visible
+    }
+
+    /// Lines of the active screen (alt screen when running, else primary).
+    pub fn screen_lines(&self) -> &[Line] {
+        match &self.alt {
+            Some(a) => &a.screen,
+            None => &self.screen,
+        }
+    }
+
+    pub fn in_alt_screen(&self) -> bool {
+        self.alt.is_some()
+    }
+
+    pub fn mouse_mode(&self) -> MouseMode {
+        self.mouse_mode
+    }
+
+    pub fn sgr_mouse(&self) -> bool {
+        self.sgr_mouse
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    pub(crate) fn set_mouse_mode(&mut self, mode: MouseMode) {
+        self.mouse_mode = mode;
+    }
+
+    pub(crate) fn set_sgr_mouse(&mut self, on: bool) {
+        self.sgr_mouse = on;
+    }
+
+    pub(crate) fn set_bracketed_paste(&mut self, on: bool) {
+        self.bracketed_paste = on;
+    }
+
+    fn active_screen_mut(&mut self) -> &mut Vec<Line> {
+        match &mut self.alt {
+            Some(a) => &mut a.screen,
+            None => &mut self.screen,
+        }
+    }
+
+    /// Switch to/from the alternate screen. `save_cursor` mirrors DECSET
+    /// 1049 semantics (cursor saved on entry, restored on exit); 47 and
+    /// 1047 switch buffers without touching the cursor. Returns whether the
+    /// state changed, so the terminal can emit an event.
+    pub(crate) fn set_alt_screen(&mut self, on: bool, save_cursor: bool) -> bool {
+        if on {
+            if self.alt.is_some() {
+                return false;
+            }
+            if save_cursor {
+                self.alt_saved_cursor = Some(self.cursor);
+            }
+            self.alt = Some(AltBuf {
+                screen: (0..self.rows).map(|_| Line::blank(self.cols)).collect(),
+            });
+        } else {
+            if self.alt.take().is_none() {
+                return false;
+            }
+            if save_cursor {
+                if let Some(c) = self.alt_saved_cursor.take() {
+                    self.cursor = c;
+                }
+            }
+        }
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.origin_mode = false;
+        self.pending_wrap = false;
+        true
     }
 
     pub fn total_lines(&self) -> u64 {
@@ -223,6 +330,18 @@ impl Grid {
             }
             std::cmp::Ordering::Equal => {}
         }
+        if let Some(alt) = &mut self.alt {
+            // Alt screens have no history: blank lines are appended at the
+            // bottom when growing, overflow is dropped when shrinking.
+            for line in alt.screen.iter_mut() {
+                Self::refit(line, cols);
+            }
+            if rows > alt.screen.len() {
+                alt.screen.resize_with(rows, || Line::blank(cols));
+            } else {
+                alt.screen.truncate(rows);
+            }
+        }
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.cursor.col = self.cursor.col.min(cols - 1);
@@ -267,35 +386,38 @@ impl Grid {
     }
 
     pub(crate) fn erase_chars(&mut self, n: usize, style: Style) {
-        let row = &mut self.screen[self.cursor.row];
+        let (row_idx, col, cols) = (self.cursor.row, self.cursor.col, self.cols);
         let blank = Cell {
             content: CellContent::Empty,
             style,
         };
-        let end = (self.cursor.col + n).min(self.cols);
-        for c in row.cells.iter_mut().take(end).skip(self.cursor.col) {
+        let row = &mut self.active_screen_mut()[row_idx];
+        let end = (col + n).min(cols);
+        for c in row.cells.iter_mut().take(end).skip(col) {
             *c = blank;
         }
     }
 
     pub(crate) fn delete_chars(&mut self, n: usize) {
-        let row = &mut self.screen[self.cursor.row];
-        let end = (self.cursor.col + n).min(self.cols);
-        row.cells.drain(self.cursor.col..end);
-        row.cells.resize(self.cols, Cell::default());
+        let (row_idx, col, cols) = (self.cursor.row, self.cursor.col, self.cols);
+        let row = &mut self.active_screen_mut()[row_idx];
+        let end = (col + n).min(cols);
+        row.cells.drain(col..end);
+        row.cells.resize(cols, Cell::default());
     }
 
     pub(crate) fn insert_chars(&mut self, n: usize, style: Style) {
+        let (row_idx, col, cols) = (self.cursor.row, self.cursor.col, self.cols);
         let blank = Cell {
             content: CellContent::Empty,
             style,
         };
-        let row = &mut self.screen[self.cursor.row];
-        let n = n.min(self.cols - self.cursor.col);
+        let row = &mut self.active_screen_mut()[row_idx];
+        let n = n.min(cols - col);
         for _ in 0..n {
-            row.cells.insert(self.cursor.col, blank);
+            row.cells.insert(col, blank);
         }
-        row.cells.truncate(self.cols);
+        row.cells.truncate(cols);
     }
 
     // ---- primitive operations used by the VTE performer ----
@@ -308,26 +430,28 @@ impl Grid {
             self.linefeed();
             self.pending_wrap = false;
         }
-        let col = self.cursor.col;
-        let row = &mut self.screen[self.cursor.row];
-        if col >= self.cols {
+        let (col, row_idx, cols) = (self.cursor.col, self.cursor.row, self.cols);
+        if col >= cols {
             return;
         }
-        row.cells[col] = Cell {
-            content: CellContent::Char(c),
-            style,
-        };
-        if width == 2 && col + 1 < self.cols {
-            row.cells[col + 1] = Cell {
-                content: CellContent::WideContinuation,
+        {
+            let row = &mut self.active_screen_mut()[row_idx];
+            row.cells[col] = Cell {
+                content: CellContent::Char(c),
                 style,
             };
+            if width == 2 && col + 1 < cols {
+                row.cells[col + 1] = Cell {
+                    content: CellContent::WideContinuation,
+                    style,
+                };
+            }
         }
-        self.cursor.col = (col + width).min(self.cols.saturating_sub(1) + 1);
+        self.cursor.col = (col + width).min(cols.saturating_sub(1) + 1);
         // Landing exactly on the last column leaves a "pending wrap" state:
         // the cursor stays, and the next printable char triggers the wrap.
-        if self.cursor.col >= self.cols {
-            self.cursor.col = self.cols - 1;
+        if self.cursor.col >= cols {
+            self.cursor.col = cols - 1;
             self.pending_wrap = true;
         } else {
             self.pending_wrap = false;
@@ -387,18 +511,29 @@ impl Grid {
     }
 
     /// Scroll region up by `n`: drop top lines (into scrollback when the
-    /// region touches the real top), blank the bottom.
+    /// region touches the real top and the primary screen is active), blank
+    /// the bottom.
     pub(crate) fn scroll_up(&mut self, n: usize) {
         let n = n.min(self.scroll_bottom - self.scroll_top + 1);
         if n == 0 {
             return;
         }
-        for _ in 0..n {
-            let removed = self.screen.remove(self.scroll_top);
-            if self.scroll_top == 0 {
-                self.push_scrollback(removed);
+        if self.alt.is_some() {
+            let (top, bottom, cols) = (self.scroll_top, self.scroll_bottom, self.cols);
+            let screen = self.active_screen_mut();
+            for _ in 0..n {
+                screen.remove(top);
+                screen.insert(bottom, Line::blank(cols));
             }
-            self.screen.insert(self.scroll_bottom, Line::blank(self.cols));
+        } else {
+            for _ in 0..n {
+                let removed = self.screen.remove(self.scroll_top);
+                if self.scroll_top == 0 {
+                    self.push_scrollback(removed);
+                }
+                self.screen
+                    .insert(self.scroll_bottom, Line::blank(self.cols));
+            }
         }
         self.pending_wrap = false;
     }
@@ -408,27 +543,30 @@ impl Grid {
         if n == 0 {
             return;
         }
+        let (top, bottom, cols) = (self.scroll_top, self.scroll_bottom, self.cols);
+        let screen = self.active_screen_mut();
         for _ in 0..n {
-            self.screen.remove(self.scroll_bottom);
-            self.screen.insert(self.scroll_top, Line::blank(self.cols));
+            screen.remove(bottom);
+            screen.insert(top, Line::blank(cols));
         }
         self.pending_wrap = false;
     }
 
     pub(crate) fn erase_line(&mut self, mode: u8, style: Style) {
-        let row = &mut self.screen[self.cursor.row];
+        let (row_idx, col) = (self.cursor.row, self.cursor.col);
         let blank = Cell {
             content: CellContent::Empty,
             style,
         };
+        let row = &mut self.active_screen_mut()[row_idx];
         match mode {
             0 => {
-                for c in row.cells.iter_mut().take(self.cols).skip(self.cursor.col) {
+                for c in row.cells.iter_mut().skip(col) {
                     *c = blank;
                 }
             }
             1 => {
-                for c in row.cells.iter_mut().take(self.cursor.col + 1) {
+                for c in row.cells.iter_mut().take(col + 1) {
                     *c = blank;
                 }
             }
@@ -442,21 +580,30 @@ impl Grid {
             content: CellContent::Empty,
             style,
         };
+        let (col, row_idx) = (self.cursor.col, self.cursor.row);
+        let cols = self.cols;
+        let screen = self.active_screen_mut();
         match mode {
             0 => {
-                self.erase_line(0, style);
-                for row in self.screen.iter_mut().skip(self.cursor.row + 1) {
+                let row = &mut screen[row_idx];
+                for c in row.cells.iter_mut().take(cols).skip(col) {
+                    *c = blank;
+                }
+                for row in screen.iter_mut().skip(row_idx + 1) {
                     row.clear_with(blank);
                 }
             }
             1 => {
-                self.erase_line(1, style);
-                for row in self.screen.iter_mut().take(self.cursor.row) {
+                let row = &mut screen[row_idx];
+                for c in row.cells.iter_mut().take(col + 1) {
+                    *c = blank;
+                }
+                for row in screen.iter_mut().take(row_idx) {
                     row.clear_with(blank);
                 }
             }
             _ => {
-                for row in &mut self.screen {
+                for row in screen.iter_mut() {
                     row.clear_with(blank);
                 }
             }
@@ -518,6 +665,8 @@ impl Grid {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.alt = None;
+        self.alt_saved_cursor = None;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.origin_mode = false;

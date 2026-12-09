@@ -1,7 +1,7 @@
 //! VTE performer: turns a byte stream into grid mutations plus terminal
 //! events (OSC 133 lifecycle, title changes, DSR responses).
 
-use crate::grid::Grid;
+use crate::grid::{Grid, MouseMode};
 use crate::style::{Color, GitInfo, Style};
 use vte::{Params, Perform};
 
@@ -13,8 +13,12 @@ pub enum TermEvent {
     Cwd(String),
     /// OSC 133;A — prompt start. `prompt_abs` is the absolute line the
     /// prompt starts on, recorded at dispatch time so chunk batching can
-    /// not skew it.
-    PromptStart { git: Option<GitInfo>, prompt_abs: u64 },
+    /// not skew it. `cwd`/`git` come from the payload metadata.
+    PromptStart {
+        git: Option<GitInfo>,
+        cwd: Option<String>,
+        prompt_abs: u64,
+    },
     /// OSC 133;B — the shell starts a user command. `cmd` is the executed
     /// command as reported by the shell hook (empty for bare integrations);
     /// the cursor position is recorded so the command can be recovered from
@@ -25,6 +29,9 @@ pub enum TermEvent {
     /// OSC 133;D — command finished. `cursor_abs` is the line the next
     /// prompt will print on.
     CommandFinished { code: i32, cursor_abs: u64 },
+    /// DECSET 1049/47/1047: an application took over the screen (vim, htop)
+    /// or gave it back. Blocks are suspended while the alt screen is up.
+    AltScreen(bool),
 }
 
 /// A response the terminal must send back to the PTY (DSR, DA).
@@ -255,11 +262,24 @@ impl Perform for Term {
                         match n {
                             25 => self.grid.set_cursor_visible(set),
                             6 => self.grid.set_origin_mode(set),
-                            1049 | 47 | 1047 => {
-                                // Alt screen: no buffer switch for block
-                                // tracking; clearing on exit keeps content sane.
-                                if !set {
-                                    self.grid.erase_display(2, Style::default());
+                            1000 => self.grid.set_mouse_mode(if set { MouseMode::Button } else { MouseMode::Off }),
+                            1002 => self.grid.set_mouse_mode(if set { MouseMode::Drag } else { MouseMode::Off }),
+                            1003 => self.grid.set_mouse_mode(if set { MouseMode::Any } else { MouseMode::Off }),
+                            1006 => self.grid.set_sgr_mouse(set),
+                            2004 => self.grid.set_bracketed_paste(set),
+                            1049 => {
+                                if self.grid.set_alt_screen(set, true) {
+                                    self.events.push(TermEvent::AltScreen(set));
+                                }
+                            }
+                            1047 => {
+                                if self.grid.set_alt_screen(set, false) {
+                                    self.events.push(TermEvent::AltScreen(set));
+                                }
+                            }
+                            47 => {
+                                if self.grid.set_alt_screen(set, false) {
+                                    self.events.push(TermEvent::AltScreen(set));
                                 }
                             }
                             _ => {}
@@ -330,12 +350,25 @@ impl Perform for Term {
                 if let Some(sub) = params.get(1) {
                     match *sub {
                         b"A" => {
+                            // Payload params are split on ';' by vte; rejoin
+                            // them so metadata pairs survive (see B below).
                             let meta = params
-                                .get(2)
-                                .and_then(|p| std::str::from_utf8(p).ok())
-                                .and_then(parse_git_meta);
+                                .get(2..)
+                                .map(|rest| {
+                                    let mut joined = Vec::new();
+                                    for (i, p) in rest.iter().enumerate() {
+                                        if i > 0 {
+                                            joined.push(b';');
+                                        }
+                                        joined.extend_from_slice(p);
+                                    }
+                                    String::from_utf8_lossy(&joined).into_owned()
+                                })
+                                .map(|s| parse_prompt_meta(&s))
+                                .unwrap_or_default();
                             self.events.push(TermEvent::PromptStart {
-                                git: meta,
+                                git: meta.git,
+                                cwd: meta.cwd,
                                 prompt_abs: self.grid.cursor_abs(),
                             });
                         }
@@ -383,15 +416,33 @@ impl Perform for Term {
     }
 }
 
-/// Parses `git=branch:dirty` metadata from an OSC 133;A payload.
-fn parse_git_meta(s: &str) -> Option<GitInfo> {
-    let rest = s.strip_prefix("git=")?;
-    let (branch, dirty) = match rest.rsplit_once(':') {
-        Some((b, d)) => (b, d == "1" || d.eq_ignore_ascii_case("true")),
-        None => (rest, false),
-    };
-    Some(GitInfo {
-        branch: branch.to_string(),
-        dirty,
-    })
+/// Metadata pairs from an OSC 133;A payload: `cwd=path;git=branch:dirty`.
+#[derive(Default)]
+struct PromptMeta {
+    cwd: Option<String>,
+    git: Option<GitInfo>,
+}
+
+fn parse_prompt_meta(s: &str) -> PromptMeta {
+    let mut meta = PromptMeta::default();
+    for pair in s.split(';') {
+        if let Some(cwd) = pair.strip_prefix("cwd=") {
+            let cwd = cwd.trim();
+            if !cwd.is_empty() {
+                meta.cwd = Some(cwd.to_string());
+            }
+        } else if let Some(git) = pair.strip_prefix("git=") {
+            let (branch, dirty) = match git.rsplit_once(':') {
+                Some((b, d)) => (b, d == "1" || d.eq_ignore_ascii_case("true")),
+                None => (git, false),
+            };
+            if !branch.is_empty() {
+                meta.git = Some(GitInfo {
+                    branch: branch.to_string(),
+                    dirty,
+                });
+            }
+        }
+    }
+    meta
 }

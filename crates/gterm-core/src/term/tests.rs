@@ -213,3 +213,76 @@ fn resize_grow_top_half_appends_bottom() {
     assert_eq!(g.line(g.total_lines() - 6).unwrap().text(), "top");
     assert_eq!(g.cursor(), before);
 }
+
+// ---- alternate screen ----
+
+#[test]
+fn alt_screen_preserves_primary_content() {
+    let mut t = Term::new(10, 4, 100);
+    feed(&mut t, "primary\r\n");
+    feed(&mut t, "\x1b[?1049h");
+    assert!(t.grid().in_alt_screen());
+    assert!(t.take_events().contains(&TermEvent::AltScreen(true)));
+    // Alt screen starts blank and does not grow scrollback.
+    assert_eq!(t.grid().total_lines(), 1);
+    feed(&mut t, "alt line 1\r\nalt 2\r\nalt 3\r\nalt 4\r\nalt 5\r\n");
+    assert_eq!(t.grid().total_lines(), 1, "alt screen never scrolls history");
+    let alt_rows: Vec<String> = t
+        .grid()
+        .screen_lines()
+        .iter()
+        .map(|l| l.text())
+        .collect();
+    assert_eq!(alt_rows[0], "alt 2");
+    assert_eq!(alt_rows[3], "alt 5");
+    // Exit restores the primary screen and the cursor position.
+    feed(&mut t, "\x1b[?1049l");
+    assert!(!t.grid().in_alt_screen());
+    assert_eq!(screen_text(&t), ["primary", "", "", ""]);
+    assert_eq!(t.take_events(), vec![TermEvent::AltScreen(false)]);
+}
+
+#[test]
+fn alt_screen_47_switches_without_cursor_save() {
+    let mut t = Term::new(10, 3, 100);
+    feed(&mut t, "\x1b[2;3Habc");
+    feed(&mut t, "\x1b[?47h");
+    assert!(t.grid().in_alt_screen());
+    assert_eq!(t.grid().cursor(), (0, 0).into());
+    feed(&mut t, "\x1b[?47l");
+    assert!(!t.grid().in_alt_screen());
+    // 47 does not save/restore the cursor.
+    assert_eq!(t.grid().cursor().row, 1);
+    assert_eq!(t.grid().cursor().col, 3);
+}
+
+#[test]
+fn alt_screen_repeat_switches_emit_single_event() {
+    let mut t = Term::new(10, 3, 100);
+    feed(&mut t, "\x1b[?1049h\x1b[?1049h");
+    assert_eq!(t.take_events(), vec![TermEvent::AltScreen(true)]);
+    feed(&mut t, "\x1b[?1049l\x1b[?1049l");
+    assert_eq!(t.take_events(), vec![TermEvent::AltScreen(false)]);
+}
+
+// ---- mouse tracking + bracketed paste ----
+
+#[test]
+fn mouse_modes_and_paste_flags() {
+    let mut t = Term::new(10, 3, 100);
+    assert_eq!(t.grid().mouse_mode(), MouseMode::Off);
+    assert!(!t.grid().sgr_mouse());
+    assert!(!t.grid().bracketed_paste());
+    feed(&mut t, "\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+    assert_eq!(t.grid().mouse_mode(), MouseMode::Button);
+    assert!(t.grid().sgr_mouse());
+    assert!(t.grid().bracketed_paste());
+    feed(&mut t, "\x1b[?1002h");
+    assert_eq!(t.grid().mouse_mode(), MouseMode::Drag);
+    feed(&mut t, "\x1b[?1003h");
+    assert_eq!(t.grid().mouse_mode(), MouseMode::Any);
+    feed(&mut t, "\x1b[?1003l\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l");
+    assert_eq!(t.grid().mouse_mode(), MouseMode::Off);
+    assert!(!t.grid().sgr_mouse());
+    assert!(!t.grid().bracketed_paste());
+}

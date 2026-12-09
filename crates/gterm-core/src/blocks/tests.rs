@@ -188,3 +188,24 @@ fn empty_block_text_when_lines_scrolled_out() {
 }
 
 
+
+#[test]
+fn prompt_metadata_carries_cwd_and_git_into_blocks() {
+    let (tracker, _) = run_osc_cycle(
+        &[("pwd", "/repo/sub", 0)],
+        ";cwd=/repo/sub;git=main:1",
+    );
+    let b = &tracker.blocks()[0];
+    assert_eq!(b.cwd.as_deref(), Some("/repo/sub"));
+    assert_eq!(b.git.as_ref().unwrap().branch, "main");
+    assert!(b.git.as_ref().unwrap().dirty);
+}
+
+#[test]
+fn prompt_zone_reports_idle_prompt_line() {
+    let (mut tracker, mut term) = run_osc_cycle(&[("ls", "a", 0)], "");
+    assert!(tracker.prompt_zone().is_none(), "no prompt seen yet");
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    let zone = tracker.prompt_zone().expect("idle prompt zone");
+    assert_eq!(zone, term.grid().cursor_abs());
+}

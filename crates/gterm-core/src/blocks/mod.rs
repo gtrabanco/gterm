@@ -41,6 +41,8 @@ pub struct Block {
     pub state: BlockState,
     pub source: BlockSource,
     pub git: Option<GitInfo>,
+    /// Working directory reported by the shell at the block's prompt.
+    pub cwd: Option<String>,
 }
 
 impl Block {
@@ -73,6 +75,8 @@ pub struct BlockTracker {
     open: Option<OpenBlock>,
     /// Last git metadata seen on a prompt start.
     last_git: Option<GitInfo>,
+    /// Last cwd metadata seen on a prompt start.
+    last_cwd: Option<String>,
     /// Prompt line recorded at the last OSC 133;A dispatch.
     last_prompt_abs: Option<u64>,
     /// Heuristic mode: last prompt-looking line that became a block boundary.
@@ -89,6 +93,7 @@ struct OpenBlock {
     cmd_end_hint: u64,
     needs_extraction: bool,
     git: Option<GitInfo>,
+    cwd: Option<String>,
     source: BlockSource,
 }
 
@@ -99,6 +104,7 @@ impl BlockTracker {
             blocks: Vec::new(),
             open: None,
             last_git: None,
+            last_cwd: None,
             last_prompt_abs: None,
             heuristic_prompt_abs: None,
             saw_osc: false,
@@ -120,6 +126,17 @@ impl BlockTracker {
         self.open.as_ref().map(|o| o.id)
     }
 
+    /// First line of the live prompt zone (the idle prompt the user is
+    /// typing on), when no block is open. The app renders this region as the
+    /// pinned input box.
+    pub fn prompt_zone(&self) -> Option<u64> {
+        if self.open.is_none() {
+            self.last_prompt_abs
+        } else {
+            None
+        }
+    }
+
     /// The id the next block will get; lets callers correlate external
     /// events (e.g. SSH exec) with the block created from them.
     pub fn peek_next_id(&self) -> u64 {
@@ -132,9 +149,10 @@ impl BlockTracker {
     pub fn on_events(&mut self, events: &[TermEvent], grid: &Grid) {
         for ev in events {
             match ev {
-                TermEvent::PromptStart { git, prompt_abs } => {
+                TermEvent::PromptStart { git, cwd, prompt_abs } => {
                     self.saw_osc = true;
                     self.last_git = git.clone();
+                    self.last_cwd = cwd.clone();
                     // A prompt start closes a still-running block (shell
                     // restarted without 133;D, e.g. crash): close as unknown.
                     if let Some(open) = self.open.take() {
@@ -156,6 +174,7 @@ impl BlockTracker {
                             },
                             needs_extraction: cmd.is_empty(),
                             git: self.last_git.clone(),
+                            cwd: self.last_cwd.clone(),
                             source: BlockSource::Osc,
                         });
                         self.next_id += 1;
@@ -175,9 +194,12 @@ impl BlockTracker {
                 TermEvent::CommandFinished { code, cursor_abs } => {
                     if let Some(open) = self.open.take() {
                         self.close_block(open, Some(*code), *cursor_abs, grid);
+                        // The consumed prompt line belongs to the closed
+                        // block now; the next 133;A opens a fresh zone.
+                        self.last_prompt_abs = None;
                     }
                 }
-                TermEvent::Title(_) | TermEvent::Cwd(_) => {}
+                TermEvent::Title(_) | TermEvent::Cwd(_) | TermEvent::AltScreen(_) => {}
             }
         }
         // Heuristic pass only when integration is absent.
@@ -255,6 +277,7 @@ impl BlockTracker {
             state,
             source: open.source,
             git: open.git,
+            cwd: open.cwd,
         });
     }
 
@@ -285,6 +308,7 @@ impl BlockTracker {
                         cmd_end_hint: abs - 1,
                         needs_extraction: false,
                         git: None,
+                        cwd: None,
                         source: BlockSource::Heuristic,
                     };
                     self.next_id += 1;
@@ -313,6 +337,7 @@ impl BlockTracker {
             state: BlockState::Unknown,
             source: BlockSource::Heuristic,
             git: None,
+            cwd: None,
         });
     }
 }
