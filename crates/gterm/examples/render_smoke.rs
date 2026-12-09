@@ -23,7 +23,7 @@ fn main() {
     )
     .expect("spawn");
 
-    // $ is the ps var: drive 200 passes, feeding whatever the shell prints.
+    // Drive 300 passes, feeding whatever the shell prints.
     for pass in 0..300 {
         if session.dead { break; }
         for cmd in session.drain() { let _ = cmd; }
