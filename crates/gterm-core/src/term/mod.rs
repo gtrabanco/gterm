@@ -244,9 +244,8 @@ impl Perform for Term {
             'h' | 'l' => {
                 let set = action == 'h';
                 if intermediates.contains(&b'?') {
-                    let mut n = 0usize;
                     for p in params.iter() {
-                        n = p.first().copied().unwrap_or(0) as usize;
+                        let n = p.first().copied().unwrap_or(0) as usize;
                         match n {
                             25 => self.grid.set_cursor_visible(set),
                             6 => self.grid.set_origin_mode(set),

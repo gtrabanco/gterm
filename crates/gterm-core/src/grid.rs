@@ -221,14 +221,6 @@ impl Grid {
         }
     }
 
-    pub(crate) fn current_row(&mut self) -> &mut Line {
-        &mut self.screen[self.cursor.row]
-    }
-
-    pub(crate) fn cursor_mut(&mut self) -> &mut Cursor {
-        &mut self.cursor
-    }
-
     pub(crate) fn set_origin_mode(&mut self, on: bool) {
         self.origin_mode = on;
         if on {

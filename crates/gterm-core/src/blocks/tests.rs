@@ -129,7 +129,7 @@ fn heuristic_ignores_output_that_looks_like_prompt_markers() {
 
 #[test]
 fn osc_takes_precedence_over_heuristics() {
-    let (tracker, _) = run_osc_cycle(&[("ls", "", 0)], "");
+    let (_tracker, _) = run_osc_cycle(&[("ls", "", 0)], "");
     // Even though output contains a line that looks like a prompt, OSC wins.
     let mut term = Term::new(80, 24, 1000);
     let mut tracker = BlockTracker::new();

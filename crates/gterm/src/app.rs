@@ -1,0 +1,769 @@
+//! Terminal app: local PTY pane with block overlays, SSH exec pane, sftp
+//! drag & drop upload.
+
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+
+use egui::{Align2, Color32, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, Vec2};
+
+use gterm_core::{Block, BlockState, PtyResponse, Term, TermEvent};
+use gterm_pty::PtySession;
+use gterm_ssh::{SshClient, SshEvent, SshOp};
+
+use crate::theme::{measure, GlyphMetrics, Theme};
+
+pub struct GtermApp {
+    config: gterm_core::Config,
+    theme: Theme,
+    metrics: GlyphMetrics,
+    term: Term,
+    tracker: gterm_core::BlockTracker,
+    pty: Option<PtySession>,
+    pty_out: Receiver<Vec<u8>>,
+    pty_resp: Receiver<PtyResponse>,
+    /// 0 = pinned to bottom; N lines scrolled up.
+    scroll: usize,
+    title: String,
+    last_shown_title: String,
+    cwd: String,
+    /// Manual selection: (abs_line_start, abs_line_end), inclusive.
+    selection: Option<(u64, u64)>,
+
+    /// Block chips hit-tested this frame: (block_id, chip_rect).
+    frame_chips: Vec<(u64, Rect)>,
+    block_menu: Option<(u64, Pos2)>,
+
+    // SSH
+    ssh: Option<SshClient>,
+    ssh_events: Option<Receiver<SshEvent>>,
+    ssh_dest_input: String,
+    ssh_connect_open: bool,
+    ssh_status: Vec<String>,
+    ssh_progress: Option<(u64, u64)>,
+}
+
+impl GtermApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: gterm_core::Config) -> Self {
+        let (pty_out_tx, pty_out) = channel();
+        let (_pty_resp_tx, pty_resp) = channel();
+        let (cols, rows) = (120u16, 36u16);
+
+        let scrollback = config.scrollback;
+        let pty =
+            PtySession::spawn(&config.shell, cols, rows, scrollback, pty_out_tx).ok();
+
+        let theme = Theme::default();
+        let metrics = measure(&cc.egui_ctx, config.font_size);
+        cc.egui_ctx.global_style_mut(|style| {
+            style.visuals.dark_mode = true;
+            style.visuals.panel_fill = theme.bg;
+            style.visuals.window_fill = theme.bg;
+            style.visuals.selection.bg_fill = theme.selection;
+            style.visuals.override_text_color = Some(theme.fg);
+        });
+
+        Self {
+            config,
+            theme,
+            metrics,
+            term: Term::new(cols as usize, rows as usize, scrollback),
+            tracker: gterm_core::BlockTracker::new(),
+            pty,
+            pty_out,
+            pty_resp,
+            scroll: 0,
+            title: "gterm".to_string(),
+            last_shown_title: String::new(),
+            cwd: String::new(),
+            selection: None,
+            frame_chips: Vec::new(),
+            block_menu: None,
+            ssh: None,
+            ssh_events: None,
+            ssh_dest_input: String::new(),
+            ssh_connect_open: false,
+            ssh_status: Vec::new(),
+            ssh_progress: None,
+        }
+    }
+
+    fn write_pty(&self, data: &[u8]) {
+        if let Some(p) = &self.pty {
+            let _ = p.write(data);
+        }
+    }
+
+    /// Pump PTY output into the parser; returns whether the screen changed.
+    fn drain_pty(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(chunk) = self.pty_out.try_recv() {
+            self.term.advance(&chunk);
+            let events = self.term.take_events();
+            self.tracker.on_events(&events, self.term.grid());
+            for ev in &events {
+                match ev {
+                    TermEvent::Title(t) => self.title = t.clone(),
+                    TermEvent::Cwd(uri) => self.cwd = uri.clone(),
+                    _ => {}
+                }
+            }
+            changed = true;
+        }
+        while let Ok(PtyResponse(bytes)) = self.pty_resp.try_recv() {
+            self.write_pty(&bytes);
+        }
+        changed
+    }
+
+    fn drain_ssh(&mut self) -> bool {
+        let mut changed = false;
+        let Some(rx) = &self.ssh_events else { return false };
+        loop {
+            match rx.try_recv() {
+                Ok(SshEvent::ExecStarted(cmd)) => {
+                    // Print a synthetic prompt line so the block tracker can
+                    // bracket the command + output like a local block.
+                    let line = format!("\r\n\x1b[90mssh $\x1b[0m {}\r\n", cmd);
+                    self.term.advance(line.as_bytes());
+                    self.tracker.on_events(
+                        &[
+                            TermEvent::PromptStart(None),
+                            TermEvent::CommandStart(String::new()),
+                            TermEvent::OutputStart,
+                        ],
+                        self.term.grid(),
+                    );
+                    changed = true;
+                }
+                Ok(SshEvent::Output(bytes)) => {
+                    self.term.advance(&bytes);
+                    let events = self.term.take_events();
+                    self.tracker.on_events(&events, self.term.grid());
+                    changed = true;
+                }
+                Ok(SshEvent::ExecDone(code)) => {
+                    self.tracker.on_events(
+                        &[TermEvent::CommandFinished(code)],
+                        self.term.grid(),
+                    );
+                    self.scroll = 0;
+                    changed = true;
+                }
+                Ok(SshEvent::UploadProgress { total, sent }) => {
+                    self.ssh_progress = Some((sent, total));
+                    changed = true;
+                }
+                Ok(SshEvent::UploadDone(path)) => {
+                    self.ssh_status.push(format!("uploaded {path}"));
+                    self.ssh_progress = None;
+                    changed = true;
+                }
+                Ok(SshEvent::Connected) => {
+                    self.ssh_status.push("connected".to_string());
+                    changed = true;
+                }
+                Ok(SshEvent::Error(e)) => {
+                    self.ssh_status.push(e);
+                    changed = true;
+                }
+                Ok(SshEvent::Closed) => {
+                    self.ssh_status.push("closed".to_string());
+                    changed = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        changed
+    }
+}
+
+impl eframe::App for GtermApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let changed = self.drain_pty() | self.drain_ssh();
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.frame_chips.clear();
+        self.handle_dropped_files(&ctx);
+        self.handle_keys(&ctx);
+
+        let rect = ui.max_rect();
+        let m = self.metrics;
+        let cols = ((rect.width() / m.width) as u16).max(2);
+        let rows = ((rect.height() / m.height) as u16).max(2);
+        if (self.term.grid().cols(), self.term.grid().rows()) != (cols as usize, rows as usize) {
+            self.term.resize(cols as usize, rows as usize);
+            if let Some(p) = &self.pty {
+                let _ = p.resize(cols, rows);
+            }
+        }
+
+        self.render_grid(&ctx, ui.painter(), rect, cols, rows);
+        self.render_blocks(&ctx, rect, cols, rows);
+        self.handle_mouse(ui, rect, rows as usize);
+        self.render_block_menu(&ctx);
+        self.ssh_ui(&ctx);
+
+        if self.title != self.last_shown_title {
+            self.last_shown_title = self.title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title.clone()));
+        }
+
+        // Cursor blink keeps the UI alive.
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+// ---- rendering ----
+
+impl GtermApp {
+    fn first_visible_abs(&self, rows: usize) -> u64 {
+        self.term
+            .grid()
+            .total_lines()
+            .saturating_sub(rows as u64)
+            .saturating_sub(self.scroll as u64)
+    }
+
+    fn render_grid(
+        &self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: Rect,
+        cols: u16,
+        rows: u16,
+    ) {
+        let m = self.metrics;
+        let theme = &self.theme;
+        let grid = self.term.grid();
+        let first = self.first_visible_abs(rows as usize);
+        let selection = self.selection;
+
+        for row in 0..rows as u64 {
+            let abs = first + row;
+            let Some(line) = grid.line(abs) else { continue };
+            let y = rect.min.y + row as f32 * m.height;
+
+            if let Some((s, e)) = selection {
+                if abs >= s.min(e) && abs <= s.max(e) {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(rect.min.x, y),
+                            Vec2::new(rect.width(), m.height),
+                        ),
+                        0.0,
+                        theme.selection,
+                    );
+                }
+            }
+
+            for (start_col, text, style) in styled_runs(line.cells(), cols as usize) {
+                let x = rect.min.x + start_col as f32 * m.width;
+                let width = text.chars().count() as f32 * m.width;
+                let fg = theme.resolve(style.fg);
+                if style.bg != gterm_core::Color::Default {
+                    painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, m.height)),
+                        0.0,
+                        theme.resolve(style.bg),
+                    );
+                }
+                let final_fg = if style.inverse { invert(fg) } else { fg };
+                let font = FontId::monospace(self.config.font_size);
+                let font2 = font.clone();
+                if style.bold {
+                    painter.text(Pos2::new(x + 0.35, y), Align2::LEFT_TOP, &text, font2, final_fg);
+                    painter.text(Pos2::new(x, y), Align2::LEFT_TOP, &text, font, final_fg);
+                } else {
+                    painter.text(Pos2::new(x, y), Align2::LEFT_TOP, &text, font, final_fg);
+                }
+                if style.underline {
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, y + m.height - 1.5),
+                            Pos2::new(x + width, y + m.height - 1.5),
+                        ],
+                        Stroke::new(1.0, final_fg),
+                    );
+                }
+            }
+        }
+
+        if grid.cursor_visible() && self.scroll == 0 {
+            let c = grid.cursor();
+            let row = (grid.total_lines().saturating_sub(first + c.row as u64 + 1)).min(rows as u64 - 1);
+            let y = rect.min.y + row as f32 * m.height;
+            let x = rect.min.x + c.col as f32 * m.width;
+            let blink_on = (ctx.input(|i| i.time) * 2.0) as usize % 2 == 0;
+            if blink_on {
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(m.width, m.height)),
+                    0.0,
+                    theme.cursor,
+                );
+            }
+        }
+    }
+
+    fn render_blocks(&mut self, ctx: &egui::Context, rect: Rect, _cols: u16, rows: u16) {
+        if !self.config.block_headers {
+            return;
+        }
+        let painter =
+            ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("gterm-blocks-overlay")));
+        let m = self.metrics;
+        let theme = self.theme.clone();
+        let first = self.first_visible_abs(rows as usize);
+        let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+        let blocks: Vec<Block> = self.tracker.blocks().to_vec();
+        let font_size = self.config.font_size;
+
+        for block in &blocks {
+            let y_top = abs_to_y(block.start_abs, first, rect.min.y, m.height);
+            let y_bottom = abs_to_y(block.end_abs, first, rect.min.y, m.height);
+            if y_bottom < rect.min.y || y_top > rect.max.y {
+                continue;
+            }
+            let block_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x, y_top),
+                Vec2::new(rect.width(), y_bottom + m.height - y_top),
+            );
+            let hovered = hover_pos.map(|p| block_rect.contains(p)).unwrap_or(false);
+            painter.rect_stroke(
+                block_rect,
+                4.0,
+                Stroke::new(
+                    if hovered { 1.5 } else { 1.0 },
+                    if hovered {
+                        theme.block_border_hover
+                    } else {
+                        theme.block_border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            let chip_h = 20.0_f32.max(m.height);
+            let chip_w = (block.command.chars().count() as f32 * m.width * 0.6 + 24.0)
+                .clamp(70.0, rect.width() * 0.7);
+            let chip_rect = Rect::from_min_size(
+                Pos2::new(block_rect.min.x + 2.0, block_rect.min.y - chip_h / 2.0),
+                Vec2::new(chip_w, chip_h),
+            );
+            painter.rect_filled(chip_rect, 3.0, theme.block_header_bg);
+            let dot = match block.state {
+                BlockState::Finished => theme.ok,
+                BlockState::Failed => theme.err,
+                _ => theme.block_header_fg,
+            };
+            painter.rect_filled(
+                Rect::from_min_size(
+                    chip_rect.min + Vec2::new(5.0, chip_h / 2.0 - 3.0),
+                    Vec2::new(6.0, 6.0),
+                ),
+                3.0,
+                dot,
+            );
+            painter.text(
+                chip_rect.min + Vec2::new(15.0, chip_h / 2.0),
+                Align2::LEFT_CENTER,
+                truncate_chars(&block.command, ((chip_w - 26.0) / (m.width * 0.6)) as usize),
+                FontId::monospace(font_size * 0.8),
+                theme.block_header_fg,
+            );
+            if let Some(git) = &block.git {
+                let badge = format!(" {}{}", git.branch, if git.dirty { "*" } else { "" });
+                painter.text(
+                    Pos2::new(chip_rect.right() + 6.0, chip_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    badge,
+                    FontId::monospace(font_size * 0.7),
+                    theme.block_border_hover,
+                );
+            }
+            self.frame_chips.push((block.id, chip_rect));
+        }
+    }
+
+    fn render_block_menu(&mut self, ctx: &egui::Context) {
+        let Some((id, pos)) = self.block_menu else { return };
+        egui::Area::new(Id::unique(("gterm-menu", id)))
+            .order(Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(170.0);
+                    let block = self.tracker.blocks().iter().find(|b| b.id == id).cloned();
+                    let Some(block) = block else { return };
+                    if ui.button("Copy output").clicked() {
+                        ctx.copy_text(block.output_text());
+                        self.block_menu = None;
+                    }
+                    if ui.button("Copy command").clicked() {
+                        ctx.copy_text(block.command.clone());
+                        self.block_menu = None;
+                    }
+                    if ui.button("Copy command + output").clicked() {
+                        ctx.copy_text(block.text.clone().unwrap_or_default());
+                        self.block_menu = None;
+                    }
+                    if ui.button("Rerun").clicked() {
+                        self.write_pty(format!("{}\r", block.command).as_bytes());
+                        self.block_menu = None;
+                    }
+                });
+            });
+        // Click outside any chip closes the menu.
+        let clicked = ctx.input(|i| i.pointer.any_click());
+        if clicked {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                let inside = self.frame_chips.iter().any(|(_, chip)| chip.contains(p));
+                if !inside {
+                    self.block_menu = None;
+                }
+            }
+        }
+    }
+
+    fn ssh_ui(&mut self, ctx: &egui::Context) {
+        if self.ssh_connect_open {
+            let mut open = true;
+            egui::Window::new("SSH")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_TOP, [0.0, 24.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("user@host[:port]");
+                        let resp = ui.text_edit_singleline(&mut self.ssh_dest_input);
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if enter || ui.button("Connect").clicked() {
+                            self.ssh_connect();
+                        }
+                    });
+                    if let Some((sent, total)) = self.ssh_progress {
+                        let frac = if total > 0 { sent as f32 / total as f32 } else { 0.0 };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!("upload {sent} / {total}")),
+                        );
+                    }
+                });
+            if !open {
+                self.ssh_connect_open = false;
+            }
+        }
+        if !self.ssh_status.is_empty() {
+            egui::Window::new("gterm-ssh-status")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -8.0])
+                .show(ctx, |ui| {
+                    ui.vertical(|ui| {
+                        for line in self.ssh_status.iter().rev().take(5) {
+                            ui.monospace(line);
+                        }
+                        if ui.small_button("Dismiss").clicked() {
+                            self.ssh_status.clear();
+                        }
+                    });
+                });
+        }
+    }
+
+    fn ssh_connect(&mut self) {
+        let dest = self.ssh_dest_input.trim().to_string();
+        if dest.is_empty() {
+            return;
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+        let cfg_path = std::path::Path::new(&home).join(".ssh").join("config");
+        let cfg_text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        let cfg = gterm_ssh::SshConfig::parse(&cfg_text);
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        let target = match gterm_ssh::resolve(&dest, &cfg, &user) {
+            Ok(t) => t,
+            Err(e) => {
+                self.ssh_status.push(e);
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        self.ssh_events = Some(rx);
+        self.ssh = Some(SshClient::start(target, tx));
+        self.ssh_status.clear();
+        self.ssh_connect_open = false;
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx
+            .input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+        for path in dropped {
+            if let Some(ssh) = &self.ssh {
+                ssh.send(SshOp::Upload {
+                    local_path: path.display().to_string(),
+                    remote_dir: ".".to_string(),
+                });
+                self.ssh_status.push("upload started".to_string());
+            }
+        }
+    }
+}
+
+// ---- input ----
+
+impl GtermApp {
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        // The SSH window captures keyboard while open.
+        if self.ssh_connect_open {
+            return;
+        }
+        let m = self.metrics;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut scroll_delta = 0.0f32;
+        let mut copy_text: Option<String> = None;
+        let mut toggle_ssh = false;
+        let max_scroll = (self.term.grid().total_lines().saturating_sub(
+            self.term.grid().rows() as u64,
+        )) as usize;
+
+        ctx.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => {
+                        if let Some((s, e)) = self.selection {
+                            copy_text = self.term.grid().text_range(s.min(e), s.max(e));
+                        } else if let Some(last) = self.tracker.blocks().last() {
+                            copy_text = Some(last.output_text());
+                        }
+                    }
+                    egui::Event::Paste(text) => {
+                        bytes.extend_from_slice(text.as_bytes());
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat: _,
+                        ..
+                    } => {
+                        let cmd = modifiers.mac_cmd || modifiers.command;
+                        if cmd && modifiers.shift && matches!(key, Key::S) {
+                            toggle_ssh = true;
+                            continue;
+                        }
+                        if cmd {
+                            continue; // Copy/Paste arrive as their own events.
+                        }
+                        match key {
+                            Key::Enter => bytes.push(b'\r'),
+                            Key::Backspace => bytes.push(0x7f),
+                            Key::Tab => bytes.push(b'\t'),
+                            Key::Escape => bytes.extend_from_slice(b"\x1b"),
+                            Key::ArrowUp => bytes.extend_from_slice(b"\x1b[A"),
+                            Key::ArrowDown => bytes.extend_from_slice(b"\x1b[B"),
+                            Key::ArrowRight => bytes.extend_from_slice(b"\x1b[C"),
+                            Key::ArrowLeft => bytes.extend_from_slice(b"\x1b[D"),
+                            Key::Home => bytes.extend_from_slice(b"\x1b[H"),
+                            Key::End => bytes.extend_from_slice(b"\x1b[F"),
+                            Key::PageUp => bytes.extend_from_slice(b"\x1b[5~"),
+                            Key::PageDown => bytes.extend_from_slice(b"\x1b[6~"),
+                            Key::Delete => bytes.extend_from_slice(b"\x1b[3~"),
+                            _ => {
+                                if modifiers.ctrl {
+                                    if let Some(ctrl_byte) = ctrl_code(*key) {
+                                        bytes.push(ctrl_byte);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    egui::Event::MouseWheel { delta, .. } => {
+                        scroll_delta += delta.y;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        if scroll_delta != 0.0 {
+            let lines = (scroll_delta.abs() / m.height.max(1.0)).ceil() as usize;
+            if scroll_delta > 0.0 {
+                self.scroll = (self.scroll + lines).min(max_scroll);
+            } else {
+                self.scroll = self.scroll.saturating_sub(lines);
+            }
+        }
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+        }
+        if toggle_ssh {
+            self.ssh_connect_open = !self.ssh_connect_open;
+        }
+        if !bytes.is_empty() {
+            self.selection = None;
+            self.scroll = 0;
+            self.write_pty(&bytes);
+        }
+    }
+
+    fn handle_mouse(&mut self, ui: &mut egui::Ui, rect: Rect, rows: usize) {
+        let m = self.metrics;
+        let response = ui.interact(rect, Id::unique("gterm-canvas"), Sense::CLICK | Sense::DRAG);
+
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let hit = self
+                    .frame_chips
+                    .iter()
+                    .find(|(_, chip)| chip.contains(pos))
+                    .map(|(id, _)| *id);
+                if let Some(id) = hit {
+                    self.block_menu = Some((id, pos));
+                    return;
+                }
+            }
+            self.block_menu = None;
+        }
+
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let start = y_to_abs(pos.y, rect, self.first_visible_abs(rows), m.height);
+                self.selection = Some((start, start));
+            }
+        }
+        if response.dragged() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if let Some((start, _)) = self.selection {
+                    let cur = y_to_abs(pos.y, rect, self.first_visible_abs(rows), m.height);
+                    self.selection = Some((start, cur));
+                }
+            }
+        }
+        if response.drag_stopped() {
+            // A click without drag clears the selection.
+            if let Some((s, e)) = self.selection {
+                if s == e {
+                    self.selection = None;
+                }
+            }
+        }
+    }
+}
+
+fn ctrl_code(key: Key) -> Option<u8> {
+    // Ctrl+letter -> control character.
+    let letter = match key {
+        Key::A => b'a',
+        Key::B => b'b',
+        Key::C => b'c',
+        Key::D => b'd',
+        Key::E => b'e',
+        Key::F => b'f',
+        Key::G => b'g',
+        Key::H => b'h',
+        Key::K => b'k',
+        Key::L => b'l',
+        Key::N => b'n',
+        Key::O => b'o',
+        Key::P => b'p',
+        Key::Q => b'q',
+        Key::R => b'r',
+        Key::S => b's',
+        Key::T => b't',
+        Key::U => b'u',
+        Key::W => b'w',
+        Key::X => b'x',
+        Key::Y => b'y',
+        Key::Z => b'z',
+        Key::OpenBracket => b'[',
+        Key::Backslash => b'\\',
+        Key::CloseBracket => b']',
+        _ => return None,
+    };
+    Some(letter - 0x60)
+}
+
+fn styled_runs(
+    cells: &[gterm_core::Cell],
+    cols: usize,
+) -> Vec<(usize, String, gterm_core::Style)> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut run_style: Option<gterm_core::Style> = None;
+    let mut run_start = 0usize;
+    for col in 0..cols.min(cells.len()) {
+        let cell = &cells[col];
+        match cell.content {
+            gterm_core::CellContent::Empty => {
+                if !run.is_empty() {
+                    if let Some(style) = run_style.take() {
+                        out.push((run_start, std::mem::take(&mut run), style));
+                    }
+                }
+            }
+            gterm_core::CellContent::WideContinuation => {}
+            gterm_core::CellContent::Char(c) => {
+                let style = cell.style;
+                if run_style.map_or(true, |s| s != style) {
+                    if !run.is_empty() {
+                        if let Some(s) = run_style {
+                            out.push((run_start, std::mem::take(&mut run), s));
+                        }
+                    }
+                    run_start = col;
+                    run_style = Some(style);
+                }
+                run.push(c);
+            }
+        }
+    }
+    if !run.is_empty() {
+        if let Some(style) = run_style {
+            out.push((run_start, run, style));
+        }
+    }
+    out
+}
+
+fn invert(c: Color32) -> Color32 {
+    Color32::from_rgb(255 - c.r(), 255 - c.g(), 255 - c.b())
+}
+
+fn abs_to_y(abs: u64, first: u64, top_y: f32, line_h: f32) -> f32 {
+    if abs < first {
+        return top_y;
+    }
+    top_y + (abs - first) as f32 * line_h
+}
+
+fn y_to_abs(y: f32, rect: Rect, first: u64, line_h: f32) -> u64 {
+    first + (((y - rect.min.y) / line_h.max(0.001)) as u64)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else if max > 1 {
+        let mut out: String = chars[..max - 1].iter().collect();
+        out.push('\u{2026}');
+        out
+    } else {
+        String::new()
+    }
+}

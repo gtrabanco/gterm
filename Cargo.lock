@@ -1974,6 +1974,8 @@ dependencies = [
 name = "gterm"
 version = "0.1.0"
 dependencies = [
+ "arboard",
+ "dirs",
  "eframe",
  "egui",
  "gterm-core",
@@ -1996,6 +1998,7 @@ dependencies = [
 name = "gterm-pty"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "gterm-core",
  "portable-pty",
 ]
