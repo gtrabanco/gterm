@@ -16,6 +16,9 @@ pub struct Config {
     /// Off by default: prompt frameworks (powerlevel10k, starship, ...)
     /// can fight a forced blank prompt and spin redrawing.
     pub blank_prompt: bool,
+    /// Minimal UI: skip the top bar, sidebar and file viewer; just the
+    /// block view full-bleed. For diagnosing with-chrome vs without.
+    pub minimal_ui: bool,
 }
 
 impl Default for Config {
@@ -28,6 +31,7 @@ impl Default for Config {
             shell: "zsh".to_string(),
             block_headers: true,
             blank_prompt: false,
+            minimal_ui: false,
         }
     }
 }
@@ -42,6 +46,7 @@ struct ConfigFile {
     shell: Option<String>,
     block_headers: Option<bool>,
     blank_prompt: Option<bool>,
+    minimal_ui: Option<bool>,
 }
 
 impl Config {
@@ -74,6 +79,9 @@ impl Config {
         }
         if let Some(v) = file.blank_prompt {
             cfg.blank_prompt = v;
+        }
+        if let Some(v) = file.minimal_ui {
+            cfg.minimal_ui = v;
         }
         Ok(cfg)
     }

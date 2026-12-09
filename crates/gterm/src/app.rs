@@ -67,6 +67,8 @@ pub struct GtermApp {
     frame_no: usize,
     /// One-frame grace so the click that opens a menu doesn't close it.
     menu_opened_this_frame: bool,
+    /// logic() invocations (heartbeat diagnostics).
+    logic_beats: usize,
 }
 
 impl GtermApp {
@@ -117,6 +119,7 @@ impl GtermApp {
             respawn_times: Vec::new(),
             frame_no: 0,
             menu_opened_this_frame: false,
+            logic_beats: 0,
         };
         app.open_local_tab();
         if debug_enabled() {
@@ -266,6 +269,15 @@ impl GtermApp {
 
 impl eframe::App for GtermApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if debug_enabled() {
+            self.logic_beats += 1;
+            if self.logic_beats % 60 == 1 {
+                eprintln!(
+                    "[gterm] logic beat {} (frames so far {})",
+                    self.logic_beats, self.frame_no
+                );
+            }
+        }
         let t0 = Instant::now();
         let changed = self.drain();
         if changed {
@@ -301,12 +313,15 @@ impl eframe::App for GtermApp {
         self.hover_pos = ctx.input(|i| i.pointer.hover_pos());
         self.handle_dropped_files(&ctx);
 
-        self.top_bar_ui(ui, &ctx);
-        if self.sidebar_open {
-            self.sidebar_ui(ui);
-        }
-        if self.file_viewer.open {
-            self.file_view_ui(ui);
+        let minimal = self.config.minimal_ui || std::env::var_os("GTERM_MINIMAL").is_some();
+        if !minimal {
+            self.top_bar_ui(ui, &ctx);
+            if self.sidebar_open {
+                self.sidebar_ui(ui);
+            }
+            if self.file_viewer.open {
+                self.file_view_ui(ui);
+            }
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(self.theme.bg))
@@ -331,6 +346,9 @@ impl eframe::App for GtermApp {
         if debug_enabled() {
             self.frame_no += 1;
             let dt = t0.elapsed();
+            // A stall the user can SEE (beachball) but that finishes after
+            // e.g. 2s would only appear as a slow frame: sample the main
+            // thread the moment it happens, on macOS via `sample`.
             let sampled = self.frame_no == 1
                 || self.frame_no <= 10
                 || self.frame_no % 60 == 0;
@@ -351,7 +369,47 @@ impl eframe::App for GtermApp {
                     if dt > Duration::from_millis(100) { " SLOW" } else { "" }
                 );
             }
+            if dt > Duration::from_millis(500) {
+                self.sample_main_thread(dt);
+            }
+        } else {
+            self.frame_no += 1;
         }
+    }
+
+}
+
+impl GtermApp {
+    /// Write a macOS `sample` of the main thread to gterm-stall.txt — the
+    /// exact stack where the UI loop is stuck.
+    fn sample_main_thread(&self, dt: Duration) {
+        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return; // at most one report per 5s
+        }
+        *last = Some(Instant::now());
+        let pid = std::process::id();
+        let path = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("gterm-stall.txt");
+        let out = std::process::Command::new("sample")
+            .args([pid.to_string().as_str(), "2", "-file", path.to_str().unwrap_or("/dev/null")])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                eprintln!(
+                    "[gterm] UI thread stalled {dt:?} — main-thread sample written to {}",
+                    path.display()
+                );
+                return;
+            }
+        }
+        // Fallback: log queues at least.
+        eprintln!(
+            "[gterm] UI thread stalled {dt:?}; sample failed (retained queues {:?})",
+            self.sessions.iter().map(|s| s.pipe_queued()).collect::<Vec<_>>()
+        );
     }
 }
 
