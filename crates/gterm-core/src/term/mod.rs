@@ -7,18 +7,24 @@ use vte::{Params, Perform};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TermEvent {
-    /// OSC 133;A — prompt start. Optional git metadata if present.
-    PromptStart(Option<GitInfo>),
-    /// OSC 133;B — the shell starts a user command.
-    CommandStart(String),
-    /// OSC 133;C — command output begins.
-    OutputStart,
-    /// OSC 133;D;<code> — command finished.
-    CommandFinished(i32),
     /// OSC 0/2 — terminal title.
     Title(String),
     /// OSC 7 — cwd report (file:// URI).
     Cwd(String),
+    /// OSC 133;A — prompt start. `prompt_abs` is the absolute line the
+    /// prompt starts on, recorded at dispatch time so chunk batching can
+    /// not skew it.
+    PromptStart { git: Option<GitInfo>, prompt_abs: u64 },
+    /// OSC 133;B — the shell starts a user command. `cmd` is the executed
+    /// command as reported by the shell hook (empty for bare integrations);
+    /// the cursor position is recorded so the command can be recovered from
+    /// the grid as a fallback.
+    CommandStart { cmd: String, cursor_abs: u64, cursor_col: usize },
+    /// OSC 133;C — command output begins.
+    OutputStart,
+    /// OSC 133;D — command finished. `cursor_abs` is the line the next
+    /// prompt will print on.
+    CommandFinished { code: i32, cursor_abs: u64 },
 }
 
 /// A response the terminal must send back to the PTY (DSR, DA).
@@ -328,17 +334,45 @@ impl Perform for Term {
                                 .get(2)
                                 .and_then(|p| std::str::from_utf8(p).ok())
                                 .and_then(parse_git_meta);
-                            self.events.push(TermEvent::PromptStart(meta));
+                            self.events.push(TermEvent::PromptStart {
+                                git: meta,
+                                prompt_abs: self.grid.cursor_abs(),
+                            });
                         }
-                        b"B" => self.events.push(TermEvent::CommandStart(String::new())),
+                        b"B" => {
+                            // Payload params are split on ';' by vte; rejoin
+                            // them so commands containing ';' survive.
+                            let cmd = match params.get(2..) {
+                                Some(rest) => {
+                                    let mut joined = Vec::new();
+                                    for (i, p) in rest.iter().enumerate() {
+                                        if i > 0 {
+                                            joined.push(b';');
+                                        }
+                                        joined.extend_from_slice(p);
+                                    }
+                                    String::from_utf8_lossy(&joined).into_owned()
+                                }
+                                None => String::new(),
+                            };
+                            let cursor = self.grid.cursor();
+                            self.events.push(TermEvent::CommandStart {
+                                cmd,
+                                cursor_abs: self.grid.cursor_abs(),
+                                cursor_col: cursor.col,
+                            });
+                        }
                         b"C" => self.events.push(TermEvent::OutputStart),
                         b"D" => {
-                            let exit = params
+                            let code = params
                                 .get(2)
                                 .and_then(|p| std::str::from_utf8(p).ok())
                                 .and_then(|s| s.trim().parse::<i32>().ok())
                                 .unwrap_or(-1);
-                            self.events.push(TermEvent::CommandFinished(exit));
+                            self.events.push(TermEvent::CommandFinished {
+                                code,
+                                cursor_abs: self.grid.cursor_abs(),
+                            });
                         }
                         _ => {}
                     }

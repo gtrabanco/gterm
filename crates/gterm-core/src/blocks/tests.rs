@@ -139,20 +139,24 @@ fn osc_takes_precedence_over_heuristics() {
     let blocks = tracker.blocks();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].source, BlockSource::Osc);
+    // Bare 133;B recovered the command from the grid at the recorded cursor.
+    assert_eq!(blocks[0].command, "echo weird");
     assert!(blocks[0].text.as_deref().unwrap().contains("prompt-ish"));
 }
 
 #[test]
 fn copy_output_when_command_line_wraps() {
     // A long command wraps over two lines; block text starts at the prompt.
+    // Real flow: user types (zle echoes), presses Enter, then the hook emits
+    // 133;B with the cursor already on the fresh line.
     let mut term = Term::new(20, 24, 1000);
     let mut tracker = BlockTracker::new();
     step(&mut term, &mut tracker, b"\x1b]133;A\x07");
     step(&mut term, &mut tracker, b"$ ");
+    step(&mut term, &mut tracker, b"echo a-very-long-command-value\r\n");
     step(&mut term, &mut tracker, b"\x1b]133;B\x07");
-    step(&mut term, &mut tracker, b"echo a-very-long-command-value");
     step(&mut term, &mut tracker, b"\x1b]133;C\x07");
-    step(&mut term, &mut tracker, b"\r\nok\r\n");
+    step(&mut term, &mut tracker, b"ok\r\n");
     step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
     let b = &tracker.blocks()[0];
     let text = b.text.as_deref().unwrap();

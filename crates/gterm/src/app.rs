@@ -136,10 +136,15 @@ impl GtermApp {
                     self.ssh_block_ids.insert(self.tracker.peek_next_id());
                     let line = format!("\r\n\x1b[90mssh $\x1b[0m {}\r\n", cmd);
                     self.term.advance(line.as_bytes());
+                    let prompt_abs = self.term.grid().cursor_abs().saturating_sub(1);
                     self.tracker.on_events(
                         &[
-                            TermEvent::PromptStart(None),
-                            TermEvent::CommandStart(String::new()),
+                            TermEvent::PromptStart { git: None, prompt_abs },
+                            TermEvent::CommandStart {
+                                cmd: cmd.clone(),
+                                cursor_abs: prompt_abs,
+                                cursor_col: 0,
+                            },
                             TermEvent::OutputStart,
                         ],
                         self.term.grid(),
@@ -154,7 +159,10 @@ impl GtermApp {
                 }
                 Ok(SshEvent::ExecDone(code)) => {
                     self.tracker.on_events(
-                        &[TermEvent::CommandFinished(code)],
+                        &[TermEvent::CommandFinished {
+                            code,
+                            cursor_abs: self.term.grid().cursor_abs(),
+                        }],
                         self.term.grid(),
                     );
                     self.scroll = 0;
@@ -679,10 +687,11 @@ impl GtermApp {
 
     /// Hidden, focused single-line field. Its only job is to hold keyboard
     /// focus so macOS enables the IME (dead keys, accented composition) and
-    /// egui emits `Event::Ime(Commit)` for composed text. The terminal
-    /// already consumed the raw events earlier in the frame; whatever the
-    /// field receives is discarded next frame.
-    fn render_ime_host(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// egui emits `Event::Ime(Commit)` for composed text. It is rendered
+    /// outside the viewport so its caret stays invisible; the terminal
+    /// consumed the raw events earlier in the frame and whatever lands in
+    /// the field is discarded next frame.
+    fn render_ime_host(&mut self, _ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.ssh_connect_open {
             return;
         }
@@ -692,12 +701,18 @@ impl GtermApp {
             return;
         }
         self.ime_buffer.clear();
-        let out = egui::TextEdit::singleline(&mut self.ime_buffer)
-            .id_salt("gterm-ime-host")
-            .frame(egui::Frame::NONE)
-            .desired_width(2.0)
-            .show(ui);
-        let host_id = out.response.response.id;
+        let ime_buffer = &mut self.ime_buffer;
+        let out = egui::Area::new(Id::unique("gterm-ime-area"))
+            .order(egui::Order::Background)
+            .fixed_pos(egui::pos2(-400.0, -400.0))
+            .show(ctx, |ui| {
+                egui::TextEdit::singleline(ime_buffer)
+                    .id_salt("gterm-ime-host")
+                    .frame(egui::Frame::NONE)
+                    .desired_width(2.0)
+                    .show(ui)
+            });
+        let host_id = out.inner.response.response.id;
         let refocus = focused.is_none() || focused == Some(host_id);
         self.ime_host = Some(host_id);
         if refocus {

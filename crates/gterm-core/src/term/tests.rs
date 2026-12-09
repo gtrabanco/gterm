@@ -90,10 +90,10 @@ fn osc133_full_lifecycle_emits_events() {
     assert_eq!(
         events,
         vec![
-            TermEvent::PromptStart(None),
-            TermEvent::CommandStart(String::new()),
+            TermEvent::PromptStart { git: None, prompt_abs: 0 },
+            TermEvent::CommandStart { cmd: String::new(), cursor_abs: 0, cursor_col: 4 },
             TermEvent::OutputStart,
-            TermEvent::CommandFinished(0),
+            TermEvent::CommandFinished { code: 0, cursor_abs: 3 },
         ]
     );
 }
@@ -105,10 +105,13 @@ fn osc133_git_metadata_parsed() {
     let events = t.take_events();
     assert_eq!(
         events[0],
-        TermEvent::PromptStart(Some(GitInfo {
-            branch: "main".into(),
-            dirty: true
-        }))
+        TermEvent::PromptStart {
+            git: Some(GitInfo {
+                branch: "main".into(),
+                dirty: true
+            }),
+            prompt_abs: 0,
+        }
     );
 }
 
@@ -116,9 +119,10 @@ fn osc133_git_metadata_parsed() {
 fn osc133_nonzero_exit() {
     let mut t = Term::new(80, 24, 1000);
     feed(&mut t, "\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;2\x07");
-    assert!(t
-        .take_events()
-        .contains(&TermEvent::CommandFinished(2)));
+    assert!(t.take_events().contains(&TermEvent::CommandFinished {
+        code: 2,
+        cursor_abs: 0
+    }));
 }
 
 #[test]

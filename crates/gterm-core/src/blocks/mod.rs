@@ -71,6 +71,8 @@ pub struct BlockTracker {
     open: Option<OpenBlock>,
     /// Last git metadata seen on a prompt start.
     last_git: Option<GitInfo>,
+    /// Prompt line recorded at the last OSC 133;A dispatch.
+    last_prompt_abs: Option<u64>,
     /// Heuristic mode: last prompt-looking line that became a block boundary.
     heuristic_prompt_abs: Option<u64>,
     saw_osc: bool,
@@ -80,6 +82,10 @@ struct OpenBlock {
     id: u64,
     start_abs: u64,
     command: String,
+    /// Grid end of the typed command when the shell hook did not report it
+    /// (bare 133;B): cursor position recorded at B dispatch time.
+    cmd_end_hint: u64,
+    needs_extraction: bool,
     git: Option<GitInfo>,
     source: BlockSource,
 }
@@ -91,6 +97,7 @@ impl BlockTracker {
             blocks: Vec::new(),
             open: None,
             last_git: None,
+            last_prompt_abs: None,
             heuristic_prompt_abs: None,
             saw_osc: false,
         }
@@ -110,30 +117,35 @@ impl BlockTracker {
         self.next_id
     }
 
-    /// Feed terminal events plus the grid state they correspond to. Must be
-    /// called with events in order, after the bytes were fed to the `Term`.
+    /// Feed terminal events plus the grid they were parsed against. Event
+    /// positions are recorded at dispatch time inside the parser, so this is
+    /// safe to call with batched chunks.
     pub fn on_events(&mut self, events: &[TermEvent], grid: &Grid) {
         for ev in events {
             match ev {
-                TermEvent::PromptStart(meta) => {
+                TermEvent::PromptStart { git, prompt_abs } => {
                     self.saw_osc = true;
-                    self.last_git = meta.clone();
-                    // A prompt start closes any running OSC block (shell
+                    self.last_git = git.clone();
+                    // A prompt start closes a still-running block (shell
                     // restarted without 133;D, e.g. crash): close as unknown.
                     if let Some(open) = self.open.take() {
-                        self.close_block(open, None, grid);
+                        self.close_block(open, None, *prompt_abs, grid);
                     }
-                    self.heuristic_prompt_abs = Some(grid.cursor_abs());
+                    self.last_prompt_abs = Some(*prompt_abs);
                 }
-                TermEvent::CommandStart(_) => {
+                TermEvent::CommandStart { cmd, cursor_abs, cursor_col } => {
                     self.saw_osc = true;
                     if self.open.is_none() {
                         self.open = Some(OpenBlock {
                             id: self.next_id,
-                            start_abs: self
-                                .heuristic_prompt_abs
-                                .unwrap_or_else(|| grid.cursor_abs()),
-                            command: String::new(),
+                            start_abs: self.last_prompt_abs.unwrap_or(*cursor_abs),
+                            command: cmd.clone(),
+                            cmd_end_hint: if *cursor_col == 0 {
+                                cursor_abs.saturating_sub(1)
+                            } else {
+                                *cursor_abs
+                            },
+                            needs_extraction: cmd.is_empty(),
                             git: self.last_git.clone(),
                             source: BlockSource::Osc,
                         });
@@ -141,17 +153,19 @@ impl BlockTracker {
                     }
                 }
                 TermEvent::OutputStart => {
-                    // Command text is now fixed on screen: read the prompt
-                    // line content from the grid.
+                    // Bare 133;B (no command payload): recover the typed
+                    // command from the grid using the recorded positions.
                     if let Some(open) = &mut self.open {
-                        if open.command.is_empty() {
-                            open.command = Self::typed_command(grid, open.start_abs);
+                        if open.needs_extraction {
+                            open.command =
+                                Self::typed_command(grid, open.start_abs, open.cmd_end_hint);
+                            open.needs_extraction = false;
                         }
                     }
                 }
-                TermEvent::CommandFinished(code) => {
+                TermEvent::CommandFinished { code, cursor_abs } => {
                     if let Some(open) = self.open.take() {
-                        self.close_block(open, Some(*code), grid);
+                        self.close_block(open, Some(*code), *cursor_abs, grid);
                     }
                 }
                 TermEvent::Title(_) | TermEvent::Cwd(_) => {}
@@ -163,22 +177,14 @@ impl BlockTracker {
         }
     }
 
-    /// Extract the typed command starting on the prompt line. Typed input can
-    /// wrap onto following lines before Enter; at 133;C time the cursor marks
-    /// the end of the typed region (on a fresh line after Enter, or mid-line
-    /// while still typing).
-    fn typed_command(grid: &Grid, start_abs: u64) -> String {
-        let cursor = grid.cursor();
-        let mut end = grid.cursor_abs();
-        if cursor.col == 0 {
-            // Enter already pressed: the fresh line is not part of the command.
-            end = end.saturating_sub(1);
-        }
+    /// Extract the typed command from the grid between recorded positions.
+    /// Used only when the shell hook reports no command payload.
+    fn typed_command(grid: &Grid, start_abs: u64, end_abs: u64) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut abs = start_abs;
-        while abs <= end {
+        while abs <= end_abs {
             let Some(line) = grid.line(abs) else { break };
-            let mut s = if abs < end {
+            let mut s = if abs < end_abs {
                 line.text_raw()
             } else {
                 line.text()
@@ -210,25 +216,25 @@ impl BlockTracker {
         }
     }
 
-    fn close_block(&mut self, open: OpenBlock, exit: Option<i32>, grid: &Grid) {
-        // At 133;D time the cursor sits on the line where the next prompt will
-        // print; the block ends at the last non-blank line before it.
-        let mut end = grid.cursor_abs().min(grid.last_abs());
+    /// Close a block. `end_hint` is the absolute line recorded when the
+    /// closing event dispatched (133;D or the next 133;A); trailing blank
+    /// lines below the real output are trimmed.
+    fn close_block(&mut self, open: OpenBlock, exit: Option<i32>, end_hint: u64, grid: &Grid) {
+        let mut end = end_hint.min(grid.last_abs());
         while end > open.start_abs
             && grid.line(end).map_or(true, |l| l.text().trim().is_empty())
         {
             end -= 1;
         }
         let start = open.start_abs.min(end);
-        let text = grid.text_range(start, end);
+        let text = grid
+            .text_range(start, end)
+            .map(|t| t.trim_end_matches('\n').to_string());
         let state = match exit {
             Some(0) => BlockState::Finished,
-            Some(c) if c != 0 => BlockState::Failed,
+            Some(_) => BlockState::Failed,
             None => BlockState::Unknown,
-            Some(_) => BlockState::Unknown,
         };
-        // Trailing blank lines in the snapshot look sloppy when copied.
-        let text = text.map(|t| t.trim_end_matches('\n').to_string());
         self.blocks.push(Block {
             id: open.id,
             command: open.command,
@@ -266,6 +272,8 @@ impl BlockTracker {
                         id: self.next_id,
                         start_abs: prev,
                         command: Self::heuristic_command(grid, prev),
+                        cmd_end_hint: abs - 1,
+                        needs_extraction: false,
                         git: None,
                         source: BlockSource::Heuristic,
                     };

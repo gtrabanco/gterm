@@ -31,9 +31,16 @@ __gterm_prompt_start() {
 }
 
 # 133;B + 133;C — the user's command starts executing; output begins
-# immediately after, so C is emitted right after B.
+# immediately after, so C is emitted right after B. The command line is
+# reported in the B payload (rejoined on ';' by the parser, so commands with
+# semicolons survive). Bytes that would break the OSC are stripped.
 __gterm_command_start() {
-  printf '\e]133;B\e\\'
+  local cmd="$1"
+  cmd="${cmd//$'\e'/}"
+  cmd="${cmd//$'\a'/}"
+  cmd="${cmd//$'\r'/ }"
+  cmd="${cmd//$'\n'/ }"
+  printf '\e]133;B;%s\e\\' "$cmd"
   printf '\e]133;C\e\\'
 }
 
