@@ -203,12 +203,14 @@ fn entry(label: &str, shortcut: Option<&str>, action: MenuAction) -> MenuItem {
 }
 
 /// The menu is on the Tooltip layer; clicks elsewhere should close it.
+/// Two SEPARATE, non-nested lock acquisitions: reading the pointer inside
+/// `ctx.input` and then calling `ctx.layer_id_at` in the same closure would
+/// re-enter `RwLock<ContextImpl>` (write held by `input`, read requested by
+/// `layer_id_at`) on this same thread — a self-deadlock that parked the main
+/// thread in `__psynch_cvwait` the moment the pointer entered the window.
 pub fn pointer_over_menu(ctx: &egui::Context) -> bool {
-    ctx.input(|i| {
-        i.pointer
-            .interact_pos()
-            .and_then(|p| ctx.layer_id_at(p))
-            .map(|l| l.order == Order::Tooltip)
-            .unwrap_or(false)
-    })
+    let pos = ctx.input(|i| i.pointer.interact_pos());
+    let Some(pos) = pos else { return false };
+    ctx.layer_id_at(pos)
+        .is_some_and(|l| l.order == Order::Tooltip)
 }
