@@ -1,7 +1,7 @@
 //! Terminal app: local PTY pane with block overlays, SSH exec pane, sftp
 //! drag & drop upload.
 
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::{Align2, Color32, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, Vec2};
 
@@ -9,7 +9,7 @@ use gterm_core::{BlockState, PtyResponse, Term, TermEvent};
 use gterm_pty::PtySession;
 use gterm_ssh::{SshClient, SshEvent, SshOp};
 
-use crate::theme::{measure, GlyphMetrics, Theme};
+use crate::theme::{GlyphMetrics, Theme, measure};
 
 pub struct GtermApp {
     config: gterm_core::Config,
@@ -65,8 +65,7 @@ impl GtermApp {
         let (cols, rows) = (120u16, 36u16);
 
         let scrollback = config.scrollback;
-        let pty =
-            PtySession::spawn(&config.shell, cols, rows, scrollback, pty_out_tx).ok();
+        let pty = PtySession::spawn(&config.shell, cols, rows, scrollback, pty_out_tx).ok();
 
         let theme = Theme::default();
         let metrics = measure(&cc.egui_ctx, config.font_size);
@@ -78,7 +77,7 @@ impl GtermApp {
             style.visuals.override_text_color = Some(theme.fg);
         });
 
-        Self {
+        let app = Self {
             config,
             theme,
             metrics,
@@ -108,7 +107,13 @@ impl GtermApp {
             ssh_status: Vec::new(),
             ssh_progress: None,
             ssh_block_ids: std::collections::HashSet::new(),
-        }
+        };
+        eprintln!(
+            "[gterm] build {} at {}",
+            env!("GTERM_BUILD_COMMIT"),
+            env!("GTERM_BUILD_TIME")
+        );
+        app
     }
 
     fn write_pty(&self, data: &[u8]) {
@@ -136,7 +141,9 @@ impl GtermApp {
                 self.tracker.on_events(&[ev], self.term.grid());
                 if is_start {
                     if let Some(id) = self.tracker.open_block_id() {
-                        self.block_started.entry(id).or_insert_with(std::time::Instant::now);
+                        self.block_started
+                            .entry(id)
+                            .or_insert_with(std::time::Instant::now);
                     }
                 } else if is_done {
                     if let Some(b) = self.tracker.blocks().last() {
@@ -156,7 +163,9 @@ impl GtermApp {
 
     fn drain_ssh(&mut self) -> bool {
         let mut changed = false;
-        let Some(rx) = &self.ssh_events else { return false };
+        let Some(rx) = &self.ssh_events else {
+            return false;
+        };
         loop {
             match rx.try_recv() {
                 Ok(SshEvent::ExecStarted(cmd)) => {
@@ -168,7 +177,11 @@ impl GtermApp {
                     let prompt_abs = self.term.grid().cursor_abs().saturating_sub(1);
                     self.tracker.on_events(
                         &[
-                            TermEvent::PromptStart { git: None, prompt_abs },
+                            TermEvent::PromptStart {
+                                git: None,
+                                cwd: None,
+                                prompt_abs,
+                            },
                             TermEvent::CommandStart {
                                 cmd: cmd.clone(),
                                 cursor_abs: prompt_abs,
@@ -301,12 +314,8 @@ impl GtermApp {
     /// Screen y of an absolute line: row height plus one BLOCK_GAP for every
     /// block boundary between the top of the viewport and this line.
     fn row_y(&self, abs: u64, first: u64, top_y: f32, line_h: f32) -> f32 {
-        let below = |a: u64| {
-            self.frame_boundaries
-                .partition_point(|&b| b < a)
-        };
-        top_y + (abs - first) as f32 * line_h
-            + (below(abs) - below(first)) as f32 * BLOCK_GAP
+        let below = |a: u64| self.frame_boundaries.partition_point(|&b| b < a);
+        top_y + (abs - first) as f32 * line_h + (below(abs) - below(first)) as f32 * BLOCK_GAP
     }
 
     fn render_grid(
@@ -356,7 +365,13 @@ impl GtermApp {
                 let font = FontId::monospace(self.config.font_size);
                 let font2 = font.clone();
                 if style.bold {
-                    painter.text(Pos2::new(x + 0.35, y), Align2::LEFT_TOP, &text, font2, final_fg);
+                    painter.text(
+                        Pos2::new(x + 0.35, y),
+                        Align2::LEFT_TOP,
+                        &text,
+                        font2,
+                        final_fg,
+                    );
                     painter.text(Pos2::new(x, y), Align2::LEFT_TOP, &text, font, final_fg);
                 } else {
                     painter.text(Pos2::new(x, y), Align2::LEFT_TOP, &text, font, final_fg);
@@ -377,10 +392,7 @@ impl GtermApp {
             let c = grid.cursor();
             // Viewport row of the cursor: rows shown above the cursor's
             // screen row are the (total - rows - first) scrolled-in lines.
-            let vrow = grid
-                .total_lines()
-                .saturating_sub(rows as u64 + first)
-                + c.row as u64;
+            let vrow = grid.total_lines().saturating_sub(rows as u64 + first) + c.row as u64;
             let vrow = vrow.min(rows as u64 - 1);
             let y = self.row_y(first + vrow, first, rect.min.y, m.height);
             let x = rect.min.x + GRID_PAD_X + c.col as f32 * m.width;
@@ -406,9 +418,7 @@ impl GtermApp {
         self.frame_block_rects.clear();
         for block in self.tracker.blocks() {
             let y_top = self.row_y(block.start_abs, first, rect.min.y, m.height) - 2.0;
-            let y_bottom = self.row_y(block.end_abs, first, rect.min.y, m.height)
-                + m.height
-                + 2.0;
+            let y_bottom = self.row_y(block.end_abs, first, rect.min.y, m.height) + m.height + 2.0;
             if y_bottom < rect.min.y || y_top > rect.max.y {
                 continue;
             }
@@ -432,13 +442,15 @@ impl GtermApp {
         let theme = self.theme.clone();
         let first = self.first_visible_abs(rows);
         let font_size = self.config.font_size;
-        let Some(hover_pos) = self.hover_pos else { return };
+        let Some(hover_pos) = self.hover_pos else {
+            return;
+        };
 
         for block in self.tracker.blocks() {
             let cmd_lines = block.cmd_lines.max(1) as u64;
             let in_top = self.row_y(block.start_abs, first, rect.min.y, m.height);
-            let in_bottom = self.row_y(block.start_abs + cmd_lines - 1, first, rect.min.y, m.height)
-                + m.height;
+            let in_bottom =
+                self.row_y(block.start_abs + cmd_lines - 1, first, rect.min.y, m.height) + m.height;
             let in_rect = Rect::from_min_max(
                 Pos2::new(rect.min.x + 2.0, in_top),
                 Pos2::new(rect.max.x - 2.0, in_bottom),
@@ -446,8 +458,10 @@ impl GtermApp {
             if !in_rect.contains(hover_pos) {
                 continue;
             }
-            let painter =
-                ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("gterm-chrome")));
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Middle,
+                Id::unique("gterm-chrome"),
+            ));
 
             // Exit dot, vertically centered on the input line.
             let dot = match block.state {
@@ -500,7 +514,9 @@ impl GtermApp {
     /// The old-style popup menu: click a block's input box and choose what
     /// to copy (or rerun). Opens below the click point, never over the box.
     fn render_block_menu(&mut self, ctx: &egui::Context) {
-        let Some((id, pos)) = self.block_menu else { return };
+        let Some((id, pos)) = self.block_menu else {
+            return;
+        };
         egui::Area::new(Id::unique(("gterm-menu", id)))
             .order(Order::Tooltip)
             .fixed_pos(pos)
@@ -548,17 +564,19 @@ impl GtermApp {
                     ui.horizontal(|ui| {
                         ui.label("user@host[:port]");
                         let resp = ui.text_edit_singleline(&mut self.ssh_dest_input);
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if enter || ui.button("Connect").clicked() {
                             self.ssh_connect();
                         }
                     });
                     if let Some((sent, total)) = self.ssh_progress {
-                        let frac = if total > 0 { sent as f32 / total as f32 } else { 0.0 };
+                        let frac = if total > 0 {
+                            sent as f32 / total as f32
+                        } else {
+                            0.0
+                        };
                         ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(format!("upload {sent} / {total}")),
+                            egui::ProgressBar::new(frac).text(format!("upload {sent} / {total}")),
                         );
                     }
                 });
@@ -629,14 +647,13 @@ impl GtermApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<std::path::PathBuf> = ctx
-            .input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .map(|f| f.path().to_path_buf())
-                    .collect()
-            });
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         for path in dropped {
             if let Some(ssh) = &self.ssh {
                 ssh.send(SshOp::Upload {
@@ -665,9 +682,11 @@ impl GtermApp {
         let mut scroll_delta = 0.0f32;
         let mut copy_text: Option<String> = None;
         let mut toggle_ssh = false;
-        let max_scroll = (self.term.grid().total_lines().saturating_sub(
-            self.term.grid().rows() as u64,
-        )) as usize;
+        let max_scroll = (self
+            .term
+            .grid()
+            .total_lines()
+            .saturating_sub(self.term.grid().rows() as u64)) as usize;
 
         ctx.input(|i| {
             for ev in &i.events {
@@ -895,10 +914,7 @@ fn ctrl_code(key: Key) -> Option<u8> {
     Some(letter - 0x60)
 }
 
-fn styled_runs(
-    cells: &[gterm_core::Cell],
-    cols: usize,
-) -> Vec<(usize, String, gterm_core::Style)> {
+fn styled_runs(cells: &[gterm_core::Cell], cols: usize) -> Vec<(usize, String, gterm_core::Style)> {
     let mut out = Vec::new();
     let mut run = String::new();
     let mut run_style: Option<gterm_core::Style> = None;
