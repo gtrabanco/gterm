@@ -122,6 +122,11 @@ impl GtermApp {
             logic_beats: 0,
         };
         app.open_local_tab();
+        eprintln!(
+            "[gterm] build {} at {}",
+            env!("GTERM_BUILD_COMMIT"),
+            env!("GTERM_BUILD_TIME")
+        );
         if debug_enabled() {
             eprintln!(
                 "[gterm] starting: shell={} user_at_host={} blank_prompt={} scrollback={}",
