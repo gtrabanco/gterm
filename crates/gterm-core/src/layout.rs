@@ -153,11 +153,7 @@ impl Layout {
     /// Line under a content-space y, or the closest line at or above it
     /// (gaps between cards snap to the line above). Returns (abs, segment id).
     pub fn abs_at_y(&self, y: f32) -> Option<(u64, u64)> {
-        let seg = self
-            .segments
-            .iter()
-            .filter(|s| s.content_top <= y)
-            .last()?;
+        let seg = self.segments.iter().filter(|s| s.content_top <= y).last()?;
         let idx = (((y - seg.content_top) / self.metrics.line_h).floor() as u64)
             .min(seg.line_count().saturating_sub(1));
         Some((seg.start_abs + idx, seg.id))
@@ -288,8 +284,7 @@ mod tests {
 
     #[test]
     fn y_offsets_stay_monotonic() {
-        let blocks: Vec<BlockSpan> =
-            (0..20).map(|i| (i, i * 10, i * 10 + 9)).collect();
+        let blocks: Vec<BlockSpan> = (0..20).map(|i| (i, i * 10, i * 10 + 9)).collect();
         let l = Layout::build(&blocks, 0, metrics());
         let mut prev = -1.0;
         for s in l.segments() {

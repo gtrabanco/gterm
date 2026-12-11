@@ -15,14 +15,26 @@ fn run_osc_cycle(commands: &[(&str, &str, i32)], extra_prompt: &str) -> (BlockTr
     let mut term = Term::new(80, 24, 1000);
     let mut tracker = BlockTracker::new();
     for (cmd, output, code) in commands {
-        step(&mut term, &mut tracker, format!("\x1b]133;A{extra_prompt}\x07").as_bytes());
+        step(
+            &mut term,
+            &mut tracker,
+            format!("\x1b]133;A{extra_prompt}\x07").as_bytes(),
+        );
         step(&mut term, &mut tracker, b"~ $ ");
         step(&mut term, &mut tracker, b"\x1b]133;B\x07");
         step(&mut term, &mut tracker, cmd.as_bytes());
         step(&mut term, &mut tracker, b"\x1b]133;C\x07");
         let crlf_output = output.replace('\n', "\r\n");
-        step(&mut term, &mut tracker, format!("\r\n{crlf_output}\r\n").as_bytes());
-        step(&mut term, &mut tracker, format!("\x1b]133;D;{code}\x07").as_bytes());
+        step(
+            &mut term,
+            &mut tracker,
+            format!("\r\n{crlf_output}\r\n").as_bytes(),
+        );
+        step(
+            &mut term,
+            &mut tracker,
+            format!("\x1b]133;D;{code}\x07").as_bytes(),
+        );
     }
     (tracker, term)
 }
@@ -133,7 +145,11 @@ fn osc_takes_precedence_over_heuristics() {
     // Even though output contains a line that looks like a prompt, OSC wins.
     let mut term = Term::new(80, 24, 1000);
     let mut tracker = BlockTracker::new();
-    step(&mut term, &mut tracker, b"\x1b]133;A\x07~ $ \x1b]133;B\x07echo weird\x1b]133;C\x07\r\n");
+    step(
+        &mut term,
+        &mut tracker,
+        b"\x1b]133;A\x07~ $ \x1b]133;B\x07echo weird\x1b]133;C\x07\r\n",
+    );
     step(&mut term, &mut tracker, b"some $ prompt-ish line\r\n");
     step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
     let blocks = tracker.blocks();
@@ -153,7 +169,11 @@ fn copy_output_when_command_line_wraps() {
     let mut tracker = BlockTracker::new();
     step(&mut term, &mut tracker, b"\x1b]133;A\x07");
     step(&mut term, &mut tracker, b"$ ");
-    step(&mut term, &mut tracker, b"echo a-very-long-command-value\r\n");
+    step(
+        &mut term,
+        &mut tracker,
+        b"echo a-very-long-command-value\r\n",
+    );
     step(&mut term, &mut tracker, b"\x1b]133;B\x07");
     step(&mut term, &mut tracker, b"\x1b]133;C\x07");
     step(&mut term, &mut tracker, b"ok\r\n");
@@ -187,14 +207,9 @@ fn empty_block_text_when_lines_scrolled_out() {
     assert_eq!(b.command, "old");
 }
 
-
-
 #[test]
 fn prompt_metadata_carries_cwd_and_git_into_blocks() {
-    let (tracker, _) = run_osc_cycle(
-        &[("pwd", "/repo/sub", 0)],
-        ";cwd=/repo/sub;git=main:1",
-    );
+    let (tracker, _) = run_osc_cycle(&[("pwd", "/repo/sub", 0)], ";cwd=/repo/sub;git=main:1");
     let b = &tracker.blocks()[0];
     assert_eq!(b.cwd.as_deref(), Some("/repo/sub"));
     assert_eq!(b.git.as_ref().unwrap().branch, "main");

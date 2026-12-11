@@ -23,7 +23,11 @@ pub enum TermEvent {
     /// command as reported by the shell hook (empty for bare integrations);
     /// the cursor position is recorded so the command can be recovered from
     /// the grid as a fallback.
-    CommandStart { cmd: String, cursor_abs: u64, cursor_col: usize },
+    CommandStart {
+        cmd: String,
+        cursor_abs: u64,
+        cursor_col: usize,
+    },
     /// OSC 133;C — command output begins.
     OutputStart,
     /// OSC 133;D — command finished. `cursor_abs` is the line the next
@@ -262,9 +266,21 @@ impl Perform for Term {
                         match n {
                             25 => self.grid.set_cursor_visible(set),
                             6 => self.grid.set_origin_mode(set),
-                            1000 => self.grid.set_mouse_mode(if set { MouseMode::Button } else { MouseMode::Off }),
-                            1002 => self.grid.set_mouse_mode(if set { MouseMode::Drag } else { MouseMode::Off }),
-                            1003 => self.grid.set_mouse_mode(if set { MouseMode::Any } else { MouseMode::Off }),
+                            1000 => self.grid.set_mouse_mode(if set {
+                                MouseMode::Button
+                            } else {
+                                MouseMode::Off
+                            }),
+                            1002 => self.grid.set_mouse_mode(if set {
+                                MouseMode::Drag
+                            } else {
+                                MouseMode::Off
+                            }),
+                            1003 => self.grid.set_mouse_mode(if set {
+                                MouseMode::Any
+                            } else {
+                                MouseMode::Off
+                            }),
                             1006 => self.grid.set_sgr_mouse(set),
                             2004 => self.grid.set_bracketed_paste(set),
                             1049 => {
@@ -315,7 +331,7 @@ impl Perform for Term {
                 self.grid.linefeed();
             } // NEL
             (None, b'M') => self.grid.reverse_linefeed(), // RI
-            (None, b'c') => self.grid.reset(),            // RIS
+            (None, b'c') => self.grid.reset(),    // RIS
             _ => {}
         }
     }

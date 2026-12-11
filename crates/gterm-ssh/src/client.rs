@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use russh::keys::PrivateKeyWithHashAlg;
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::PrivateKeyWithHashAlg;
-use russh::{client, Disconnect};
+use russh::{Disconnect, client};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,7 +23,10 @@ pub enum SshEvent {
     ExecStarted(String),
     Output(Vec<u8>),
     ExecDone(i32),
-    UploadProgress { total: u64, sent: u64 },
+    UploadProgress {
+        total: u64,
+        sent: u64,
+    },
     UploadDone(String),
     Error(String),
     Closed,
@@ -33,7 +36,10 @@ pub enum SshEvent {
 pub enum SshOp {
     Exec(String),
     /// Upload a local file to a remote directory (path or "." for cwd).
-    Upload { local_path: String, remote_dir: String },
+    Upload {
+        local_path: String,
+        remote_dir: String,
+    },
     Close,
 }
 
@@ -80,11 +86,10 @@ impl client::Handler for ClientHandler {
                 return Ok(true);
             }
             // Host seen before with a different key: reject (MITM guard).
-            if existing
-                .lines()
-                .any(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
-                    == format!("{} {}", self.host, self.port))
-            {
+            if existing.lines().any(|l| {
+                l.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+                    == format!("{} {}", self.host, self.port)
+            }) {
                 self.errors
                     .push("host key changed; refusing connection".to_string());
                 return Ok(false);
@@ -181,7 +186,10 @@ async fn run(
                     let _ = events.send(SshEvent::Error(e));
                 }
             }
-            SshOp::Upload { local_path, remote_dir } => {
+            SshOp::Upload {
+                local_path,
+                remote_dir,
+            } => {
                 if let Err(e) = upload(&mut session, &events, &local_path, &remote_dir).await {
                     let _ = events.send(SshEvent::Error(e));
                 }
@@ -279,7 +287,8 @@ async fn exec(
     let mut code = 0i32;
     let mut closed = false;
     let mut channel = channel;
-    while !closed {        match channel.wait().await {
+    while !closed {
+        match channel.wait().await {
             Some(russh::ChannelMsg::Data { data }) => {
                 let _ = events.send(SshEvent::Output(data.to_vec()));
             }
@@ -308,11 +317,7 @@ async fn upload(
     let mut file = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| format!("open {local_path}: {e}"))?;
-    let total = file
-        .metadata()
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let file_name = Path::new(local_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -336,11 +341,7 @@ async fn upload(
     } else {
         remote_dir.to_string()
     };
-    let remote_path = format!(
-        "{}/{}",
-        dir.trim_end_matches('/'),
-        file_name
-    );
+    let remote_path = format!("{}/{}", dir.trim_end_matches('/'), file_name);
 
     let mut remote = sftp
         .open_with_flags(
@@ -354,7 +355,10 @@ async fn upload(
     let mut buf = vec![0u8; 32 * 1024];
     let mut last_report = 0u64;
     loop {
-        let n = file.read(&mut buf).await.map_err(|e| format!("read: {e}"))?;
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             break;
         }
@@ -368,14 +372,11 @@ async fn upload(
             let _ = events.send(SshEvent::UploadProgress { total, sent });
         }
     }
-    remote
-        .shutdown()
-        .await
-        .map_err(|e| format!("close: {e}"))?;
+    remote.shutdown().await.map_err(|e| format!("close: {e}"))?;
     let _ = events.send(SshEvent::UploadProgress { total, sent });
     let _ = events.send(SshEvent::UploadDone(remote_path));
     Ok(())
 }
 
 // Re-export for the app crate.
-pub use crate::target::{parse_target, resolve, expand_home, SshConfig, SshTarget};
+pub use crate::target::{SshConfig, SshTarget, expand_home, parse_target, resolve};

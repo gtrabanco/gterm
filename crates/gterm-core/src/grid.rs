@@ -257,9 +257,11 @@ impl Grid {
             return None;
         }
         let idx = idx as usize;
-        Some(self.scrollback.get(idx).unwrap_or_else(|| {
-            &self.screen[idx - self.scrollback.len()]
-        }))
+        Some(
+            self.scrollback
+                .get(idx)
+                .unwrap_or_else(|| &self.screen[idx - self.scrollback.len()]),
+        )
     }
 
     /// Inclusive absolute range to text, one `Line::text` per row. Rows that
@@ -630,8 +632,16 @@ impl Grid {
 
     pub(crate) fn move_row_relative(&mut self, dy: i64) {
         // Respect scroll margins when the cursor starts inside the region.
-        let top = if self.in_scroll_region() { self.scroll_top } else { 0 };
-        let bottom = if self.in_scroll_region() { self.scroll_bottom } else { self.rows - 1 };
+        let top = if self.in_scroll_region() {
+            self.scroll_top
+        } else {
+            0
+        };
+        let bottom = if self.in_scroll_region() {
+            self.scroll_bottom
+        } else {
+            self.rows - 1
+        };
         let target = (self.cursor.row as i64 + dy).clamp(top as i64, bottom as i64);
         self.cursor.row = target as usize;
         self.pending_wrap = false;

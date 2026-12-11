@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 pub const ZSH_INTEGRATION: &str = include_str!("../shell/zsh/integration.zsh");
 
@@ -93,7 +93,10 @@ impl PtySession {
         cmd.args(["-l", "-i"]);
         cmd.env("ZDOTDIR", shim_dir.to_string_lossy().to_string());
         cmd.env("GTERM_ORIG_ZDOTDIR", &orig_zdotdir);
-        cmd.env("GTERM_INTEGRATION_DIR", shim_dir.to_string_lossy().to_string());
+        cmd.env(
+            "GTERM_INTEGRATION_DIR",
+            shim_dir.to_string_lossy().to_string(),
+        );
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
@@ -197,8 +200,7 @@ mod live_tests {
     fn spawns_shell_and_reads_output() {
         let (tx, rx) = std::sync::mpsc::channel();
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        let mut session =
-            PtySession::spawn(&shell, 80, 24, 1000, tx).expect("spawn shell");
+        let mut session = PtySession::spawn(&shell, 80, 24, 1000, tx).expect("spawn shell");
         // Write a command and give the shell time to echo it.
         std::thread::sleep(std::time::Duration::from_millis(500));
         let _ = session.write(b"echo GTERM_OK\r");

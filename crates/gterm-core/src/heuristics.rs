@@ -73,7 +73,9 @@ mod tests {
         assert!(!looks_like_prompt("total 48"));
         assert!(!looks_like_prompt("cost: 42$"));
         assert!(!looks_like_prompt("END$"));
-        assert!(!looks_like_prompt("drwxr-xr-x  12 user  staff   384B Jan  1 10:00 ."));
+        assert!(!looks_like_prompt(
+            "drwxr-xr-x  12 user  staff   384B Jan  1 10:00 ."
+        ));
     }
 
     #[test]

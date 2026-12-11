@@ -1,7 +1,7 @@
 //! Dark theme palette and monospace font loading. macOS-first: SF Mono if
 //! installed, Menlo always present as fallback.
 
-use egui::{Color32, FontDefinitions, FontData, FontFamily, FontId};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -107,12 +107,13 @@ pub fn install_fonts(ctx: &egui::Context, preferred: &str) {
         }
         if candidate.starts_with('/') {
             if let Ok(bytes) = std::fs::read(&candidate) {
-                defs.font_data.insert(
-                    "gterm-mono".to_string(),
-                    FontData::from_owned(bytes).into(),
-                );
+                defs.font_data
+                    .insert("gterm-mono".to_string(), FontData::from_owned(bytes).into());
                 for family in [FontFamily::Monospace, FontFamily::Proportional] {
-                    defs.families.entry(family).or_default().insert(0, "gterm-mono".to_string());
+                    defs.families
+                        .entry(family)
+                        .or_default()
+                        .insert(0, "gterm-mono".to_string());
                 }
                 loaded = true;
             }

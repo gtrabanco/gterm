@@ -36,7 +36,11 @@ pub fn parse_target(dest: &str) -> Result<SshTarget, String> {
     if host.is_empty() {
         return Err(format!("invalid destination '{dest}'"));
     }
-    Ok(SshTarget { user, host: host.to_string(), port })
+    Ok(SshTarget {
+        user,
+        host: host.to_string(),
+        port,
+    })
 }
 
 /// One `Host` block from an ssh_config file.
@@ -129,7 +133,11 @@ impl SshConfig {
 }
 
 /// Applies an ssh_config: expands aliases and fills defaults.
-pub fn resolve(dest: &str, config: &SshConfig, default_user: &str) -> Result<ResolvedTarget, String> {
+pub fn resolve(
+    dest: &str,
+    config: &SshConfig,
+    default_user: &str,
+) -> Result<ResolvedTarget, String> {
     let target = parse_target(dest)?;
     // The host part of the destination may itself be an ssh_config alias.
     let entry = config.lookup(&target.host);
@@ -157,7 +165,12 @@ pub fn resolve(dest: &str, config: &SshConfig, default_user: &str) -> Result<Res
     if identity_files.is_empty() {
         identity_files = vec!["~/.ssh/id_ed25519".to_string(), "~/.ssh/id_rsa".to_string()];
     }
-    Ok(ResolvedTarget { user, host, port, identity_files })
+    Ok(ResolvedTarget {
+        user,
+        host,
+        port,
+        identity_files,
+    })
 }
 
 /// Minimal glob for ssh_config Host patterns: `*`, `?` and literal chars.
@@ -196,15 +209,27 @@ mod tests {
     fn parses_destination_forms() {
         assert_eq!(
             parse_target("server1").unwrap(),
-            SshTarget { user: None, host: "server1".into(), port: 22 }
+            SshTarget {
+                user: None,
+                host: "server1".into(),
+                port: 22
+            }
         );
         assert_eq!(
             parse_target("gabe@box.internal").unwrap(),
-            SshTarget { user: Some("gabe".into()), host: "box.internal".into(), port: 22 }
+            SshTarget {
+                user: Some("gabe".into()),
+                host: "box.internal".into(),
+                port: 22
+            }
         );
         assert_eq!(
             parse_target("gabe@box.internal:2222").unwrap(),
-            SshTarget { user: Some("gabe".into()), host: "box.internal".into(), port: 2222 }
+            SshTarget {
+                user: Some("gabe".into()),
+                host: "box.internal".into(),
+                port: 2222
+            }
         );
         assert!(parse_target("").is_err());
         assert!(parse_target("@host").is_err());
@@ -243,7 +268,8 @@ Host *.prod.internal
 
     #[test]
     fn resolves_through_config() {
-        let cfg = SshConfig::parse("Host home\n  HostName 192.168.1.10\n  User gabe\n  Port 2222\n");
+        let cfg =
+            SshConfig::parse("Host home\n  HostName 192.168.1.10\n  User gabe\n  Port 2222\n");
         let r = resolve("home", &cfg, "me").unwrap();
         assert_eq!(r.host, "192.168.1.10");
         assert_eq!(r.user, "gabe");
@@ -257,7 +283,10 @@ Host *.prod.internal
         let r3 = resolve("plain.example", &cfg, "me").unwrap();
         assert_eq!(r3.user, "me");
         assert_eq!(r3.port, 22);
-        assert_eq!(r3.identity_files, vec!["~/.ssh/id_ed25519", "~/.ssh/id_rsa"]);
+        assert_eq!(
+            r3.identity_files,
+            vec!["~/.ssh/id_ed25519", "~/.ssh/id_rsa"]
+        );
     }
 
     #[test]
@@ -272,7 +301,10 @@ Host *.prod.internal
 
     #[test]
     fn expands_home() {
-        assert_eq!(expand_home("~/.ssh/id_rsa", "/home/g"), "/home/g/.ssh/id_rsa");
+        assert_eq!(
+            expand_home("~/.ssh/id_rsa", "/home/g"),
+            "/home/g/.ssh/id_rsa"
+        );
         assert_eq!(expand_home("~", "/home/g"), "/home/g");
         assert_eq!(expand_home("/abs/path", "/home/g"), "/abs/path");
     }

@@ -5,8 +5,8 @@
 //! shells without integration.
 
 use crate::grid::Grid;
-use crate::term::TermEvent;
 use crate::style::GitInfo;
+use crate::term::TermEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockState {
@@ -149,7 +149,11 @@ impl BlockTracker {
     pub fn on_events(&mut self, events: &[TermEvent], grid: &Grid) {
         for ev in events {
             match ev {
-                TermEvent::PromptStart { git, cwd, prompt_abs } => {
+                TermEvent::PromptStart {
+                    git,
+                    cwd,
+                    prompt_abs,
+                } => {
                     self.saw_osc = true;
                     self.last_git = git.clone();
                     self.last_cwd = cwd.clone();
@@ -160,7 +164,11 @@ impl BlockTracker {
                     }
                     self.last_prompt_abs = Some(*prompt_abs);
                 }
-                TermEvent::CommandStart { cmd, cursor_abs, cursor_col } => {
+                TermEvent::CommandStart {
+                    cmd,
+                    cursor_abs,
+                    cursor_col,
+                } => {
                     self.saw_osc = true;
                     if self.open.is_none() {
                         self.open = Some(OpenBlock {
@@ -252,9 +260,7 @@ impl BlockTracker {
     /// lines below the real output are trimmed.
     fn close_block(&mut self, open: OpenBlock, exit: Option<i32>, end_hint: u64, grid: &Grid) {
         let mut end = end_hint.min(grid.last_abs());
-        while end > open.start_abs
-            && grid.line(end).map_or(true, |l| l.text().trim().is_empty())
-        {
+        while end > open.start_abs && grid.line(end).map_or(true, |l| l.text().trim().is_empty()) {
             end -= 1;
         }
         let start = open.start_abs.min(end);
