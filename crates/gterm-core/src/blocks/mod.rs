@@ -191,12 +191,11 @@ impl BlockTracker {
                 TermEvent::OutputStart => {
                     // Bare 133;B (no command payload): recover the typed
                     // command from the grid using the recorded positions.
-                    if let Some(open) = &mut self.open {
-                        if open.needs_extraction {
-                            open.command =
-                                Self::typed_command(grid, open.start_abs, open.cmd_end_hint);
-                            open.needs_extraction = false;
-                        }
+                    if let Some(open) = &mut self.open
+                        && open.needs_extraction
+                    {
+                        open.command = Self::typed_command(grid, open.start_abs, open.cmd_end_hint);
+                        open.needs_extraction = false;
                     }
                 }
                 TermEvent::CommandFinished { code, cursor_abs } => {
@@ -229,10 +228,10 @@ impl BlockTracker {
                 line.text()
             };
             let first = parts.is_empty();
-            if first || crate::heuristics::looks_like_prompt(&s) {
-                if let Some(pos) = crate::heuristics::prompt_marker_pos(&s) {
-                    s = s[pos..].to_string();
-                }
+            if (first || crate::heuristics::looks_like_prompt(&s))
+                && let Some(pos) = crate::heuristics::prompt_marker_pos(&s)
+            {
+                s = s[pos..].to_string();
             }
             parts.push(s);
             abs += 1;
@@ -260,7 +259,7 @@ impl BlockTracker {
     /// lines below the real output are trimmed.
     fn close_block(&mut self, open: OpenBlock, exit: Option<i32>, end_hint: u64, grid: &Grid) {
         let mut end = end_hint.min(grid.last_abs());
-        while end > open.start_abs && grid.line(end).map_or(true, |l| l.text().trim().is_empty()) {
+        while end > open.start_abs && grid.line(end).is_none_or(|l| l.text().trim().is_empty()) {
             end -= 1;
         }
         let start = open.start_abs.min(end);
@@ -305,22 +304,22 @@ impl BlockTracker {
                 continue;
             }
             // New prompt line found at `abs`. Close the previous region.
-            if let Some(prev) = self.heuristic_prompt_abs {
-                if abs > prev {
-                    let open = OpenBlock {
-                        id: self.next_id,
-                        start_abs: prev,
-                        command: Self::heuristic_command(grid, prev),
-                        cmd_end_hint: abs - 1,
-                        needs_extraction: false,
-                        git: None,
-                        cwd: None,
-                        source: BlockSource::Heuristic,
-                    };
-                    self.next_id += 1;
-                    // The new prompt line belongs to no block yet.
-                    self.close_heuristic(open, abs - 1, grid);
-                }
+            if let Some(prev) = self.heuristic_prompt_abs
+                && abs > prev
+            {
+                let open = OpenBlock {
+                    id: self.next_id,
+                    start_abs: prev,
+                    command: Self::heuristic_command(grid, prev),
+                    cmd_end_hint: abs - 1,
+                    needs_extraction: false,
+                    git: None,
+                    cwd: None,
+                    source: BlockSource::Heuristic,
+                };
+                self.next_id += 1;
+                // The new prompt line belongs to no block yet.
+                self.close_heuristic(open, abs - 1, grid);
             }
             self.heuristic_prompt_abs = Some(abs);
         }

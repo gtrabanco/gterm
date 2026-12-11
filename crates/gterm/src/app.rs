@@ -145,12 +145,11 @@ impl GtermApp {
                             .entry(id)
                             .or_insert_with(std::time::Instant::now);
                     }
-                } else if is_done {
-                    if let Some(b) = self.tracker.blocks().last() {
-                        if let Some(t0) = self.block_started.remove(&b.id) {
-                            self.block_duration.insert(b.id, t0.elapsed());
-                        }
-                    }
+                } else if is_done
+                    && let Some(b) = self.tracker.blocks().last()
+                    && let Some(t0) = self.block_started.remove(&b.id)
+                {
+                    self.block_duration.insert(b.id, t0.elapsed());
                 }
             }
             changed = true;
@@ -337,17 +336,18 @@ impl GtermApp {
             let Some(line) = grid.line(abs) else { continue };
             let y = self.row_y(abs, first, rect.min.y, m.height);
 
-            if let Some((s, e)) = selection {
-                if abs >= s.min(e) && abs <= s.max(e) {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(rect.min.x, y),
-                            Vec2::new(rect.width(), m.height),
-                        ),
-                        0.0,
-                        theme.selection,
-                    );
-                }
+            if let Some((s, e)) = selection
+                && abs >= s.min(e)
+                && abs <= s.max(e)
+            {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.min.x, y),
+                        Vec2::new(rect.width(), m.height),
+                    ),
+                    0.0,
+                    theme.selection,
+                );
             }
 
             for (start_col, text, style) in styled_runs(line.cells(), cols as usize) {
@@ -396,7 +396,7 @@ impl GtermApp {
             let vrow = vrow.min(rows as u64 - 1);
             let y = self.row_y(first + vrow, first, rect.min.y, m.height);
             let x = rect.min.x + GRID_PAD_X + c.col as f32 * m.width;
-            let blink_on = (ctx.input(|i| i.time) * 2.0) as usize % 2 == 0;
+            let blink_on = ((ctx.input(|i| i.time) * 2.0) as usize).is_multiple_of(2);
             if blink_on {
                 painter.rect_filled(
                     Rect::from_min_size(Pos2::new(x, y), Vec2::new(m.width, m.height)),
@@ -714,7 +714,6 @@ impl GtermApp {
                         key,
                         pressed: true,
                         modifiers,
-                        repeat: _,
                         ..
                     } => {
                         let cmd = modifiers.mac_cmd || modifiers.command;
@@ -740,10 +739,10 @@ impl GtermApp {
                             Key::PageDown => bytes.extend_from_slice(b"\x1b[6~"),
                             Key::Delete => bytes.extend_from_slice(b"\x1b[3~"),
                             _ => {
-                                if modifiers.ctrl {
-                                    if let Some(ctrl_byte) = ctrl_code(*key) {
-                                        bytes.push(ctrl_byte);
-                                    }
+                                if modifiers.ctrl
+                                    && let Some(ctrl_byte) = ctrl_code(*key)
+                                {
+                                    bytes.push(ctrl_byte);
                                 }
                             }
                         }
@@ -856,26 +855,25 @@ impl GtermApp {
             }
         }
 
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let start = y_to_abs(pos.y, rect, self.first_visible_abs(rows), m.height);
-                self.selection = Some((start, start));
-            }
+        if response.drag_started()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let start = y_to_abs(pos.y, rect, self.first_visible_abs(rows), m.height);
+            self.selection = Some((start, start));
         }
-        if response.dragged() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                if let Some((start, _)) = self.selection {
-                    let cur = y_to_abs(pos.y, rect, self.first_visible_abs(rows), m.height);
-                    self.selection = Some((start, cur));
-                }
-            }
+        if response.dragged()
+            && let Some(pos) = response.interact_pointer_pos()
+            && let Some((start, _)) = self.selection
+        {
+            let cur = y_to_abs(pos.y, rect, self.first_visible_abs(rows), m.height);
+            self.selection = Some((start, cur));
         }
         if response.drag_stopped() {
             // A click without drag clears the selection.
-            if let Some((s, e)) = self.selection {
-                if s == e {
-                    self.selection = None;
-                }
+            if let Some((s, e)) = self.selection
+                && s == e
+            {
+                self.selection = None;
             }
         }
     }
@@ -919,24 +917,23 @@ fn styled_runs(cells: &[gterm_core::Cell], cols: usize) -> Vec<(usize, String, g
     let mut run = String::new();
     let mut run_style: Option<gterm_core::Style> = None;
     let mut run_start = 0usize;
-    for col in 0..cols.min(cells.len()) {
-        let cell = &cells[col];
+    for (col, cell) in cells.iter().enumerate().take(cols.min(cells.len())) {
         match cell.content {
             gterm_core::CellContent::Empty => {
-                if !run.is_empty() {
-                    if let Some(style) = run_style.take() {
-                        out.push((run_start, std::mem::take(&mut run), style));
-                    }
+                if !run.is_empty()
+                    && let Some(style) = run_style.take()
+                {
+                    out.push((run_start, std::mem::take(&mut run), style));
                 }
             }
             gterm_core::CellContent::WideContinuation => {}
             gterm_core::CellContent::Char(c) => {
                 let style = cell.style;
-                if run_style.map_or(true, |s| s != style) {
-                    if !run.is_empty() {
-                        if let Some(s) = run_style {
-                            out.push((run_start, std::mem::take(&mut run), s));
-                        }
+                if run_style != Some(style) {
+                    if !run.is_empty()
+                        && let Some(s) = run_style
+                    {
+                        out.push((run_start, std::mem::take(&mut run), s));
                     }
                     run_start = col;
                     run_style = Some(style);
@@ -945,10 +942,10 @@ fn styled_runs(cells: &[gterm_core::Cell], cols: usize) -> Vec<(usize, String, g
             }
         }
     }
-    if !run.is_empty() {
-        if let Some(style) = run_style {
-            out.push((run_start, run, style));
-        }
+    if !run.is_empty()
+        && let Some(style) = run_style
+    {
+        out.push((run_start, run, style));
     }
     out
 }

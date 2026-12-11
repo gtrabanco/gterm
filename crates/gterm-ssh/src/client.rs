@@ -212,31 +212,31 @@ async fn authenticate(
     home: &str,
 ) -> Result<(), String> {
     // 1. ssh-agent identities.
-    if let Ok(mut agent) = AgentClient::connect_env().await {
-        if let Ok(identities) = agent.request_identities().await {
-            for identity in identities {
-                let hash = session
-                    .best_supported_rsa_hash()
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten();
-                let auth = session
-                    .authenticate_publickey_with(
-                        target.user.clone(),
-                        identity.public_key().into_owned(),
-                        hash,
-                        &mut agent,
-                    )
-                    .await;
-                match auth {
-                    Ok(r) if r.success() => return Ok(()),
-                    Err(e) => {
-                        // Agent declined to sign; keep trying others.
-                        let _ = e;
-                    }
-                    Ok(_) => {}
+    if let Ok(mut agent) = AgentClient::connect_env().await
+        && let Ok(identities) = agent.request_identities().await
+    {
+        for identity in identities {
+            let hash = session
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let auth = session
+                .authenticate_publickey_with(
+                    target.user.clone(),
+                    identity.public_key().into_owned(),
+                    hash,
+                    &mut agent,
+                )
+                .await;
+            match auth {
+                Ok(r) if r.success() => return Ok(()),
+                Err(e) => {
+                    // Agent declined to sign; keep trying others.
+                    let _ = e;
                 }
+                Ok(_) => {}
             }
         }
     }

@@ -42,26 +42,26 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         let file: ConfigFile = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut cfg = Config::default();
-        if let Some(v) = file.font_family {
-            if !v.trim().is_empty() {
-                cfg.font_family = v;
-            }
+        if let Some(v) = file.font_family
+            && !v.trim().is_empty()
+        {
+            cfg.font_family = v;
         }
         if let Some(v) = file.font_size {
             cfg.font_size = v.clamp(1.0, 128.0);
         }
-        if let Some(v) = file.theme {
-            if !v.trim().is_empty() {
-                cfg.theme = v;
-            }
+        if let Some(v) = file.theme
+            && !v.trim().is_empty()
+        {
+            cfg.theme = v;
         }
         if let Some(v) = file.scrollback {
             cfg.scrollback = v.clamp(100, 100_000);
         }
-        if let Some(v) = file.shell {
-            if !v.trim().is_empty() {
-                cfg.shell = v;
-            }
+        if let Some(v) = file.shell
+            && !v.trim().is_empty()
+        {
+            cfg.shell = v;
         }
         if let Some(v) = file.block_headers {
             cfg.block_headers = v;

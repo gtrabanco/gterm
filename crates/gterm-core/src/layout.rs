@@ -153,7 +153,7 @@ impl Layout {
     /// Line under a content-space y, or the closest line at or above it
     /// (gaps between cards snap to the line above). Returns (abs, segment id).
     pub fn abs_at_y(&self, y: f32) -> Option<(u64, u64)> {
-        let seg = self.segments.iter().filter(|s| s.content_top <= y).last()?;
+        let seg = self.segments.iter().rfind(|s| s.content_top <= y)?;
         let idx = (((y - seg.content_top) / self.metrics.line_h).floor() as u64)
             .min(seg.line_count().saturating_sub(1));
         Some((seg.start_abs + idx, seg.id))

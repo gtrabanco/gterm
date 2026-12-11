@@ -63,9 +63,7 @@ impl Line {
     }
 
     pub(crate) fn clear_with(&mut self, cell: Cell) {
-        for c in &mut self.cells {
-            *c = cell;
-        }
+        self.cells.fill(cell);
     }
 
     /// Plain text, trailing blanks trimmed. Wide continuations render as
@@ -232,10 +230,8 @@ impl Grid {
             if self.alt.take().is_none() {
                 return false;
             }
-            if save_cursor {
-                if let Some(c) = self.alt_saved_cursor.take() {
-                    self.cursor = c;
-                }
+            if save_cursor && let Some(c) = self.alt_saved_cursor.take() {
+                self.cursor = c;
             }
         }
         self.scroll_top = 0;

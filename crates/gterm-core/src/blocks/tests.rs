@@ -110,7 +110,7 @@ fn heuristic_fallback_brackets_blocks() {
     assert!(!tracker.saw_osc());
     // First block is closed when the second prompt line appears.
     let blocks = tracker.blocks();
-    assert!(blocks.len() >= 1, "expected at least one heuristic block");
+    assert!(!blocks.is_empty(), "expected at least one heuristic block");
     assert_eq!(blocks[0].source, BlockSource::Heuristic);
     assert_eq!(blocks[0].command, "ls -la");
     let text = blocks[0].text.as_deref().unwrap();

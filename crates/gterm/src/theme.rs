@@ -105,18 +105,18 @@ pub fn install_fonts(ctx: &egui::Context, preferred: &str) {
         if loaded {
             break;
         }
-        if candidate.starts_with('/') {
-            if let Ok(bytes) = std::fs::read(&candidate) {
-                defs.font_data
-                    .insert("gterm-mono".to_string(), FontData::from_owned(bytes).into());
-                for family in [FontFamily::Monospace, FontFamily::Proportional] {
-                    defs.families
-                        .entry(family)
-                        .or_default()
-                        .insert(0, "gterm-mono".to_string());
-                }
-                loaded = true;
+        if candidate.starts_with('/')
+            && let Ok(bytes) = std::fs::read(&candidate)
+        {
+            defs.font_data
+                .insert("gterm-mono".to_string(), FontData::from_owned(bytes).into());
+            for family in [FontFamily::Monospace, FontFamily::Proportional] {
+                defs.families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, "gterm-mono".to_string());
             }
+            loaded = true;
         }
     }
     ctx.set_fonts(defs);

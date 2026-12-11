@@ -149,7 +149,7 @@ pub fn resolve(
     // An explicitly typed port always wins; otherwise config, then 22.
     let explicit_port = dest
         .split('@')
-        .last()
+        .next_back()
         .map(|h| h.contains(':'))
         .unwrap_or(false);
     let port = if explicit_port {

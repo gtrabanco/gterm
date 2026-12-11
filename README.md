@@ -107,9 +107,19 @@ target parsing) is fully covered; I/O paths have a live PTY smoke test.
 
 ## Roadmap
 
-- [x] MVP: pty + renderer + blocks + git prompt
-- [x] MVP: SSH exec + sftp drag & drop
-- [ ] Phase 2: AI block integration (local ollama/llama.cpp or API-key
-      provider via env var, output back into the block)
-- [ ] Phase 2: richer config (keybindings, theme palettes)
-- [ ] Tabs / panes if the single-pane model starts to hurt
+Tracked as GitHub issues + milestones (v0.1 → v0.4). The rule that got us
+here: one step at a time, each step used for a full day on the real Mac
+before the next lands. CI (fmt + clippy -D warnings + tests) guards every
+push to main.
+
+- [x] v0.1 — MVP rollback: pty + renderer + blocks + git prompt,
+      SSH exec + sftp drag & drop (last verified build, 3496af6)
+- [x] v0.1 — stability fixes carried over: no system-font fallback
+      (startup freeze on macOS 27), build stamp on stderr
+- [ ] v0.2 — daily robustness: SSH auth/keyboard-interactive, remote
+      interactive PTY session, visible connection state, focus after
+      overlays, copy/rerun edge cases, scrollback perf budget (#2–#7)
+- [ ] v0.3 — Warp look rebuilt in verified increments: top bar, sidebar
+      tabs, block cards, pinned input, file viewer (#8)
+- [ ] v0.4 — own features: sftp v2 (progress/cancel/queue), workflows
+      palette, AI block integration with a local provider (#9–#11)

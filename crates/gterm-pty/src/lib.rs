@@ -30,8 +30,7 @@ pub fn shim_files(orig_zdotdir: &str) -> Vec<(String, String)> {
         ),
         (
             ".zshrc".to_string(),
-            format!(
-                "# gterm zsh shim - sources the user's rc, then the integration.\n\
+            "# gterm zsh shim - sources the user's rc, then the integration.\n\
                  ZDOTDIR=\"$GTERM_ORIG_ZDOTDIR\"\n\
                  if [[ -f \"$ZDOTDIR/.zshrc\" ]]; then\n\
                  \x20 source \"$ZDOTDIR/.zshrc\"\n\
@@ -39,7 +38,7 @@ pub fn shim_files(orig_zdotdir: &str) -> Vec<(String, String)> {
                  \x20 source \"$HOME/.zshrc\"\n\
                  fi\n\
                  source \"$GTERM_INTEGRATION_DIR/integration.zsh\"\n"
-            ),
+                .to_string(),
         ),
         ("integration.zsh".to_string(), integration.to_string()),
     ]

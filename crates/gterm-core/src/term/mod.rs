@@ -293,10 +293,8 @@ impl Perform for Term {
                                     self.events.push(TermEvent::AltScreen(set));
                                 }
                             }
-                            47 => {
-                                if self.grid.set_alt_screen(set, false) {
-                                    self.events.push(TermEvent::AltScreen(set));
-                                }
+                            47 if self.grid.set_alt_screen(set, false) => {
+                                self.events.push(TermEvent::AltScreen(set));
                             }
                             _ => {}
                         }
@@ -349,17 +347,17 @@ impl Perform for Term {
         };
         match code {
             0 | 2 => {
-                if let Some(t) = params.get(1) {
-                    if let Ok(s) = std::str::from_utf8(t) {
-                        self.events.push(TermEvent::Title(s.to_string()));
-                    }
+                if let Some(t) = params.get(1)
+                    && let Ok(s) = std::str::from_utf8(t)
+                {
+                    self.events.push(TermEvent::Title(s.to_string()));
                 }
             }
             7 => {
-                if let Some(t) = params.get(1) {
-                    if let Ok(s) = std::str::from_utf8(t) {
-                        self.events.push(TermEvent::Cwd(s.to_string()));
-                    }
+                if let Some(t) = params.get(1)
+                    && let Ok(s) = std::str::from_utf8(t)
+                {
+                    self.events.push(TermEvent::Cwd(s.to_string()));
                 }
             }
             133 => {
