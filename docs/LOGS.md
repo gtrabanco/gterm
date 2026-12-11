@@ -15,3 +15,20 @@ Entries are appended in chronological order. Each entry records what the session
 
 → Next: /clear (or your agent's context reset) is now safe — the session is captured
   · resume later → no specific next step; this was a research/knowledge session
+
+## 2026-12-11T17:35:47Z — main — narrative
+
+**Summary:** Rollback de gterm al último build verificado (3496af6), blindaje anti-regresión con CI, corrección de dos regresiones de la v0.1 (prompt invisible + freeze en click), y conversión de todas las features en issues con hitos. La app arranca, escribe, ejecuta SSH (incluyendo ssh_config), blocks, copy/rerun, drag & drop sftp — funcional a diario excepto el freeze por click que queda como #12.
+
+**Decisions:**
+- El rediseño Warp completo (`warp-redesign` rama) no se reintegra; se reconstruye en pasos separados con la regla del día de uso real antes de cada nuevo paso (#8).
+- CI (`.github/workflows/ci.yml`) con `fmt --check + clippy -D warnings + test` bloquea cada push a main — 4m23s, verde desde la primera ejecución.
+- Clippy `-D warnings` instalado con el workspace ya limpio; de haberse puesto una puerta ruidosa, la primera CI fallaría y nadie la miraría.
+- El zsh integration no puede depender de una feature que no existe en la rama actual: `PS1=''` fue corregido porque el input box de Warp que lo justificaba vive en `warp-redesign` (#2b2c62c).
+- Diagnóstico se materializa como issues con evidencia, no como fixes inmediatos (user instruction).
+
+**Next:**
+- #13: cambiar `strip = "symbols"` → `debuginfo` en `Cargo.toml` (una línea) → spindumps simbolizables a partir de entonces
+- #12: caracterizar el freeze en click (reproducible? solo con menú? en tab SSH? con output en pantalla?) → aplicar hipótesis ordenadas por coste
+- #14: watchdog thread auto-sample del main thread en freeze (puede paralelizarse)
+- Usuario: cerrar #1 cuando 50 clicks en bloques no congelen y el día de uso sea limpio
