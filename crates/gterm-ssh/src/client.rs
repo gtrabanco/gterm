@@ -158,19 +158,37 @@ async fn run(
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
     let known_hosts = Path::new(&home).join(".ssh").join("known_hosts");
 
-    let config = Arc::new(client::Config::default());
-    let handler = ClientHandler {
-        known_hosts,
-        host: target.host.clone(),
-        port: target.port,
-        errors: Vec::new(),
-    };
     let addr = (target.host.as_str(), target.port);
-    let mut session = client::connect(config, addr, handler)
-        .await
-        .map_err(|e| format!("connect: {e}"))?;
-
-    authenticate(&mut session, &target, &home).await?;
+    // Bounded connect+auth: an unreachable host must fail loudly in seconds,
+    // not park the silent UI for the kernel's TCP timeout (~75s+).
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let connect = async {
+        let config = Arc::new(client::Config::default());
+        let handler = ClientHandler {
+            known_hosts: known_hosts.clone(),
+            host: target.host.clone(),
+            port: target.port,
+            errors: Vec::new(),
+        };
+        let mut session = client::connect(config, addr, handler)
+            .await
+            .map_err(|e| format!("connect {}: {e}", target.host))?;
+        authenticate(&mut session, &target, &home)
+            .await
+            .map_err(|e| format!("auth {}: {e}", target.host))?;
+        Ok::<_, String>(session)
+    };
+    let mut session = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(format!(
+                "connect {}: timed out after {}s",
+                target.host,
+                CONNECT_TIMEOUT.as_secs()
+            ))
+        }
+    };
 
     let _ = events.send(SshEvent::Connected);
 

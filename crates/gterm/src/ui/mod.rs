@@ -10,5 +10,6 @@ pub mod input;
 pub mod menu;
 pub mod raw;
 pub mod sidebar;
+pub mod ssh_state;
 pub mod toast;
 pub mod topbar;

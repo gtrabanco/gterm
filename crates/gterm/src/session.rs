@@ -71,6 +71,9 @@ pub struct Session {
     pub bookmarks: HashSet<u64>,
     /// Upload in flight: (sent, total).
     pub ssh_progress: Option<(u64, u64)>,
+    /// Handshake lifecycle, rendered persistently (connecting…, failed)
+    /// instead of a 4-second toast that outlives its message on slow links.
+    pub ssh_state: crate::ui::ssh_state::SshConnectionState,
 }
 
 impl Session {
@@ -177,6 +180,11 @@ impl Session {
             ssh_block_ids: HashSet::new(),
             bookmarks: HashSet::new(),
             ssh_progress: None,
+            ssh_state: if kind == SessionKind::Ssh {
+                crate::ui::ssh_state::SshConnectionState::Connecting
+            } else {
+                crate::ui::ssh_state::SshConnectionState::Connected
+            },
         }
     }
 
@@ -354,9 +362,11 @@ impl Session {
                     self.pending_status.push(format!("uploaded {path}"));
                 }
                 Ok(SshEvent::Connected) => {
+                    self.ssh_state = crate::ui::ssh_state::SshConnectionState::Connected;
                     self.pending_status.push("connected".to_string());
                 }
                 Ok(SshEvent::Error(e)) => {
+                    self.ssh_state = crate::ui::ssh_state::SshConnectionState::Failed(e.clone());
                     self.pending_status.push(e);
                 }
                 Ok(SshEvent::Closed) => {
@@ -438,6 +448,13 @@ impl Session {
     pub fn input_zone(&self) -> Option<(u64, u64)> {
         let g = self.term.grid();
         if g.in_alt_screen() || self.tracker.open_block_id().is_some() {
+            return None;
+        }
+        // A SSH tab that is not connected has no input line yet: the
+        // handshake state renders instead (crates/gterm/src/ui/ssh_state.rs).
+        if self.kind == SessionKind::Ssh
+            && self.ssh_state != crate::ui::ssh_state::SshConnectionState::Connected
+        {
             return None;
         }
         match self.kind {

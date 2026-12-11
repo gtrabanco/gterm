@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, CornerRadius, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2,
+    Align2, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2,
     ViewportCommand,
 };
 
@@ -810,6 +810,18 @@ impl GtermApp {
             );
             let input_rect = input_card.as_ref().map(|c| c.rect);
 
+            // SSH handshake status: persistent line where the input card
+            // would be, so a slow/failed connect is never a silent tab.
+            if input_card.is_none()
+                && session.kind == SessionKind::Ssh
+                && !matches!(
+                    session.ssh_state,
+                    crate::ui::ssh_state::SshConnectionState::Connected
+                )
+            {
+                self.ssh_status_ui(ui.painter(), central, session, &m);
+            }
+
             ((), layout, scroll, blocks_rect, hits, input_rect)
         };
         // ---- mutation phase: session borrows closed ----
@@ -1065,6 +1077,45 @@ impl GtermApp {
         for bytes in reports {
             self.send_to_active(&bytes);
         }
+    }
+
+    /// Persistent SSH handshake banner (connecting/failed) drawn where the
+    /// input card sits; the 4s toasts alone made slow connects look dead.
+    fn ssh_status_ui(
+        &self,
+        painter: &egui::Painter,
+        central: Rect,
+        session: &Session,
+        m: &crate::theme::GlyphMetrics,
+    ) {
+        use crate::ui::ssh_state::SshConnectionState;
+        let (text, color) = match &session.ssh_state {
+            SshConnectionState::Connecting => (
+                format!("connecting to {}…", session.user_at_host),
+                self.theme.dim,
+            ),
+            SshConnectionState::Failed(e) => (format!("ssh failed: {e}"), self.theme.err),
+            SshConnectionState::Connected => return,
+        };
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                central.left() + blocks::CARD_MARGIN_X,
+                central.bottom() - m.height * 2.2,
+            ),
+            Vec2::new(central.width() - 2.0 * blocks::CARD_MARGIN_X, m.height * 1.8),
+        );
+        painter.add(Shape::rect_filled(
+            rect,
+            CornerRadius::same(8),
+            self.theme.input_bg,
+        ));
+        painter.text(
+            Pos2::new(rect.left() + 12.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::monospace(self.config.font_size),
+            color,
+        );
     }
 
     fn blocks_wheel(&mut self, ctx: &egui::Context, blocks_rect: Rect, _layout: &Layout) {
