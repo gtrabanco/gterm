@@ -1,0 +1,679 @@
+#!/usr/bin/env node
+/**
+ * secret-scan.mjs — the deterministic push-range secret scan (issue #487).
+ *
+ * The defect it exists for: the repository's only barrier against a committed
+ * credential was one line of the `review-security` checklist, conducted by a
+ * model inside a review pass that can be skipped. The leak path the issue names
+ * is cheap — a real token pasted into a fixture, a test, a log line or a
+ * session-fragment example under `docs/`, riding a prose-only push that skips
+ * every test-bearing gate step.
+ *
+ * Why it lives here: issue #552's owner decision — "secret scan sin el local-gate
+ * debe estar en el template de agentic workflow" — a target project has no
+ * `scripts/local-gate.mjs`, so the scan cannot depend on it. This file is the
+ * one implementation; `secret-scan.sh` beside it is the runner a project arms as
+ * a `pre-push` hook, and the repository that ships it calls this same file from
+ * its own gate step. A second copy anywhere is the defect.
+ *
+ * Where: the scanned root — `--root <dir>`, default: the caller's git
+ * working-tree top. Deliberately not the module's own directory (a project
+ * carries this file at `.agentic-workflow/hooks/`) and not the raw working
+ * directory: `git ls-files` answers relative to it, so a run from a subdirectory
+ * would silently scan less. A `pre-push` hook already runs at the tree's top, so
+ * both doors agree.
+ *
+ * What it reads: the added lines of a push range (`--base`, default: the first
+ * candidate that adds lines — the upstream merge-base, then `origin/main`'s,
+ * skipping one already in sync with HEAD — then the whole tracked tree when
+ * none resolves: a shallow CI clone has no range, a range-less hook must still
+ * be judged, and a candidate that adds nothing must never read as an empty
+ * pass — the fallback is *more* scanning, never a skip). Every
+ * tracked text path is in scope; no directory is exempt.
+ *
+ * The rules are shapes, not guesses, and the closed set is `RULES`:
+ *
+ *   private-key           a PEM private-key header
+ *   github-token          `gh[pousr]_…` and `github_pat_…`
+ *   gitlab-token          `glpat-…`
+ *   openai-key            `sk-…`, `sk-proj-…`, `sk-ant-…`
+ *   aws-access-key        `AKIA`/`ASIA`/`ABIA`/`ACCA` + 16 upper-case base32
+ *   google-api-key        `AIza` + 35
+ *   slack-token           `xox[baposr]-…`
+ *   npm-token             `npm_` + 36
+ *   sendgrid-key          `SG.` + 22 + `.` + 43
+ *   jwt                   three base64url segments behind `eyJ`
+ *   credential-assignment `<key name>[:=] <payload>` — quoted or bare (a dotenv,
+ *                         ini or YAML line carries no quotes), the key name may
+ *                         be the tail of a longer identifier (`DB_PASSWORD=`),
+ *                         and the payload passes the entropy and placeholder
+ *                         floors (the issue's "high-entropy payloads" half)
+ *   connection-string     `scheme://user:<payload>@host`
+ *
+ * Fails closed, in the gate's own conventions: one `FINDING <file>:<line> —
+ * <rule>: <detail>` line per finding, a tally, then `verdict: PASS|FAIL`.
+ * exit 0 only on PASS, 1 on a finding, 2 on a usage error — including an
+ * unreadable tree, an unresolvable `--base` and a malformed allowlist, because
+ * a scanner that cannot look must never report nothing to see.
+ *
+ * A match is never echoed: the detail carries a 4-character prefix and the
+ * payload's length, so a finding in a CI log does not republish the secret it
+ * caught.
+ *
+ * The allowlist is the only way a benign shape stops being a finding: one entry
+ * per `path` (+ `*` glob) and `rule` (`*` allowed), each with a reason. It is
+ * project configuration, never implementation: `--allowlist <path>` (relative to
+ * the root) or the default `.agentic-workflow/hooks/secret-scan-allowlist.json`,
+ * and an absent file allows nothing. An entry that matches nothing in whole-tree
+ * mode is itself a finding, so the file cannot rot into silence.
+ *
+ * Known limit (declared, not silent): a binary container — an archive, a
+ * compiled artifact, a compressed chunk — is skipped by extension or by a NUL
+ * byte. There is no size ceiling: a ceiling would be a blind spot, and the
+ * largest tracked text file in this repository is the journal at 1.6 MB.
+ *
+ * Read-only: it writes nothing, calls no network, and holds no state between
+ * runs. Its corpus is the shipping repository's `scripts/secret-scan.test.mjs`;
+ * the template's own entry-point suite is `tests/test-secret-scan.sh` beside it.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+/** The project's allowlist, resolved under the scanned root — the
+ *  `hooks/guard-allow.txt` pattern: a file the project writes, never one the
+ *  scanner carries, and an absent file allows nothing. */
+export const DEFAULT_ALLOWLIST_REL = ".agentic-workflow/hooks/secret-scan-allowlist.json";
+const SCHEMA = "secret-scan@1";
+
+/** The scanned root: the caller's git working-tree top, or `null` when the
+ *  directory is not inside a checkout. Deliberately not the module's directory
+ *  (a project carries this file at `.agentic-workflow/hooks/`) and not the raw
+ *  working directory (`git ls-files` would answer relative to it, so a run from
+ *  a subdirectory would silently scan less). */
+export function resolveRoot(directory = process.cwd()) {
+  const result = spawnSync("git", ["-C", directory, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+  if (result.status !== 0 || result.error !== undefined) return null;
+  const top = result.stdout.trim();
+  return top === "" ? null : path.resolve(top);
+}
+
+/** `git ls-files`/`git diff` over a large tree: the same 64 MiB ceiling the
+ *  other push-range gates use, because spawnSync's 1 MiB default kills a range
+ *  whose diff is larger than a big commit. */
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
+/** The closed rule vocabulary. Adding a provider shape adds a row here, a
+ *  pattern below and a positive case in the suite — never a second scan.
+ *  Order is report order within one line. */
+export const RULES = Object.freeze([
+  "private-key",
+  "github-token",
+  "gitlab-token",
+  "openai-key",
+  "aws-access-key",
+  "google-api-key",
+  "slack-token",
+  "npm-token",
+  "sendgrid-key",
+  "jwt",
+  "credential-assignment",
+  "connection-string",
+]);
+
+/**
+ * The prefix-anchored provider rules. A prefix is what makes a shape specific
+ * enough to judge without a context window; the floors are detection floors
+ * (long enough that prose cannot reach them), never a claim about a documented
+ * byte count — GitHub's own docs note the installation-token format is being
+ * extended, which is why the GitHub floor is not an equality.
+ */
+const PROVIDER_PATTERNS = Object.freeze([
+  ["github-token", /\bgh[pousr]_[A-Za-z0-9]{20,}\b/],
+  ["github-token", /\bgithub_pat_[A-Za-z0-9_]{20,}\b/],
+  ["gitlab-token", /\bglpat-[A-Za-z0-9_-]{20,}\b/],
+  ["openai-key", /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/],
+  ["aws-access-key", /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/],
+  ["google-api-key", /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ["slack-token", /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/],
+  ["npm-token", /\bnpm_[A-Za-z0-9]{36}\b/],
+  ["sendgrid-key", /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/],
+  ["jwt", /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/],
+]);
+
+const PRIVATE_KEY = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
+
+/** `<key name>: "<payload>"` — the key name is the context, the payload decides.
+ *  The quote is optional: a dotenv, ini or YAML line carries none, and the key
+ *  name may be the tail of a longer identifier (`DB_PASSWORD=`), so the boundary
+ *  before it is any non-alphanumeric while the boundary after it stays strict
+ *  (`[:=]` must follow) — that is what keeps `tokenizer=` out. The bare branch
+ *  stops at whitespace, quotes and the statement punctuation a code line puts
+ *  after a value. */
+const ASSIGNMENT = /(?:^|[^A-Za-z0-9])(api[_-]?key|apikey|api[_-]?token|secret[_-]?key|secret|token|access[_-]?token|auth[_-]?token|password|passwd|pwd|client[_-]?secret|private[_-]?key|credential)["']?\s*[:=]\s*(?:(['"`])([^'"`\s]{8,})\2|([^\s'"`;,\)\]}]{8,}))/gi;
+
+/** `<scheme>://<user>:<payload>@<host>` — no key name, so the shape is the rule. */
+const CONNECTION = /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^/\s@]{8,})@/gi;
+
+/** The payload floors. A payload must look like a credential, not like a word. */
+const PAYLOAD_MIN_LENGTH = 12;
+const PAYLOAD_MIN_ENTROPY = 3.0;
+const UNMIXED_MIN_ENTROPY = 4.2;
+const PLACEHOLDER_WORDS = Object.freeze([
+  "placeholder",
+  "todo",
+  "tbd",
+  "fixme",
+  "changeme",
+  "change-me",
+  "change_me",
+  "replace",
+  "example",
+  "sample",
+  "dummy",
+  "fake",
+  "redacted",
+  "secret",
+  "token",
+  "password",
+  "string",
+  "not-real",
+  "notreal",
+]);
+
+/** Containers a text pass cannot judge. Extension first, then the NUL byte. */
+const BINARY_EXTENSIONS = new Set([
+  ".gz", ".tgz", ".zip", ".bz2", ".xz", ".7z", ".tar", ".rar",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
+  ".pdf", ".psd", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+  ".so", ".dylib", ".dll", ".node", ".wasm", ".jar", ".class", ".pyc",
+  ".p12", ".pfx", ".jks", ".keystore", ".bin", ".dat", ".mp3", ".mp4", ".mov",
+]);
+
+const USAGE = `usage: secret-scan [--root <dir>] [--base <rev>] [--all] [--allowlist <path>] [--json]
+
+  --root <dir>       the tree to scan (default: the caller's git working-tree top)
+  --base <rev>       the push range's base (default: the first candidate that adds
+                     lines — the upstream merge-base, then origin/main's — else
+                     the whole tracked tree)
+  --allowlist <path> the allowlist file, relative to the root (default:
+                     ${DEFAULT_ALLOWLIST_REL}; an
+                     absent file allows nothing)
+                whole tracked tree)
+  --all         scan every tracked file at the head, not a range (exclusive
+                with --base)
+  --json        one JSON object instead of the fixed text block
+
+stdout: one "ALLOWLISTED <file>:<line> — <rule>" line per allowlisted hit, one
+"FINDING <file>:<line> — <rule>: <detail>" line per finding, the tally, the
+verdict. exit: 0 pass · 1 findings · 2 usage`;
+
+function usage(message) {
+  process.stderr.write(`secret-scan: ${message}\n`);
+  process.stderr.write(`${USAGE}\n`);
+  process.exit(2);
+}
+
+/** Shannon entropy per character, base 2. The issue's "high-entropy payloads". */
+export function entropy(value) {
+  const text = String(value ?? "");
+  if (text.length === 0) return 0;
+  const counts = new Map();
+  for (const char of text) counts.set(char, (counts.get(char) ?? 0) + 1);
+  let total = 0;
+  for (const count of counts.values()) {
+    const share = count / text.length;
+    total -= share * Math.log2(share);
+  }
+  return total;
+}
+
+/** A match is never echoed: a 4-character prefix and the length only. */
+export function redact(value) {
+  const text = String(value ?? "");
+  if (text.length <= 8) return `***(${text.length} chars)`;
+  return `${text.slice(0, 4)}…(${text.length} chars)`;
+}
+
+/** A value that references something else is not a credential: `${{ … }}`,
+ *  `${VAR}`, `<placeholder>`, `%(…)s`. */
+export function referenceFault(value) {
+  const text = String(value ?? "");
+  if (/^\$\{[^}]*\}$/.test(text)) return "an interpolation, not a credential";
+  if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(text)) return "an interpolation, not a credential";
+  if (/^\$\([^)]*\)$/.test(text)) return "a command substitution, not a credential";
+  if (/^\{\{.*\}\}$/.test(text)) return "a template expression, not a credential";
+  if (/^<[^>]*>$/.test(text)) return "a placeholder, not a credential";
+  if (/^%\([^)]*\)s?$/.test(text)) return "a template expression, not a credential";
+  if (text.includes("${")) return "a template interpolation, not a credential";
+  return null;
+}
+
+/** A documented placeholder is not a credential, and neither is filler. */
+export function placeholderFault(value) {
+  const text = String(value ?? "");
+  if (/^(?:x{3,}|\*{3,}|\.{3,}|-{3,}|_+|0+)$/.test(text)) return "a filler run, not a credential";
+  const lowered = text.toLowerCase();
+  for (const word of PLACEHOLDER_WORDS) {
+    if (lowered.includes(word)) return `the placeholder "${word}", not a credential`;
+  }
+  if (/(?:^|[-_])your[-_]/.test(lowered) || /[-_]here$/.test(lowered)) return "a placeholder, not a credential";
+  return null;
+}
+
+/**
+ * The payload floor: length, reference and placeholder refusals, then the
+ * entropy test the issue names. A payload mixing letters and digits is judged on
+ * entropy alone; an unmixed one has to clear a higher bar, because a run of
+ * digits or a word with a hyphen is not a credential.
+ */
+export function payloadFault(value) {
+  const text = String(value ?? "");
+  if (text.length < PAYLOAD_MIN_LENGTH) return `too short: ${text.length} char(s)`;
+  // A value that begins with `/` is an absolute path or a literal pattern
+  // (`const X_TOKEN = /re/`), never a credential — the shape the widened
+  // assignment boundary started flagging (external-verify correction batch).
+  if (text.startsWith("/")) return "a path or a literal pattern, not a credential";
+  const reference = referenceFault(text);
+  if (reference) return reference;
+  const placeholder = placeholderFault(text);
+  if (placeholder) return placeholder;
+  const measured = entropy(text);
+  const mixed = /[A-Za-z]/.test(text) && /\d/.test(text);
+  if (!mixed && measured < UNMIXED_MIN_ENTROPY) {
+    return `no credential shape: no letter-and-digit mix and entropy ${measured.toFixed(2)}`;
+  }
+  if (measured < PAYLOAD_MIN_ENTROPY) return `entropy ${measured.toFixed(2)} is below the credential floor`;
+  return null;
+}
+
+/** One line, every rule, at most one finding per rule. */
+export function scanLine(line) {
+  const text = String(line ?? "");
+  const hits = [];
+  const seen = new Set();
+  const add = (rule, detail) => {
+    if (seen.has(rule)) return;
+    seen.add(rule);
+    hits.push({ rule, detail });
+  };
+  if (PRIVATE_KEY.test(text)) add("private-key", "a private-key header");
+  for (const [rule, pattern] of PROVIDER_PATTERNS) {
+    const match = pattern.exec(text);
+    if (match) add(rule, `value "${redact(match[0])}"`);
+  }
+  for (const match of text.matchAll(ASSIGNMENT)) {
+    const payload = match[3] ?? match[4];
+    if (payloadFault(payload) === null) add("credential-assignment", `value "${redact(payload)}"`);
+  }
+  for (const match of text.matchAll(CONNECTION)) {
+    const payload = match[1];
+    if (payloadFault(payload) === null) add("connection-string", `password "${redact(payload)}"`);
+  }
+  return hits;
+}
+
+/** A whole file's worth of lines, with their new-side line numbers. */
+export function scanText(text) {
+  const findings = [];
+  String(text ?? "")
+    .split("\n")
+    .forEach((line, at) => {
+      for (const hit of scanLine(line)) findings.push({ line: at + 1, rule: hit.rule, detail: hit.detail });
+    });
+  return findings;
+}
+
+/**
+ * The added lines of a unified diff, with the new-side file and line number.
+ * Only `+` lines count: a range is judged by what it adds, so a secret the range
+ * removes is the repair and never a finding.
+ */
+export function addedLines(diffText) {
+  const added = [];
+  let file = null;
+  let lineNumber = 0;
+  let inHunk = false;
+  for (const raw of String(diffText ?? "").split("\n")) {
+    if (raw.startsWith("diff --git ") || raw.startsWith("Binary files ")) {
+      file = null;
+      inHunk = false;
+      continue;
+    }
+    if (raw.startsWith("+++ ")) {
+      const target = raw.slice(4).trim();
+      file = target === "/dev/null" ? null : target.replace(/^b\//, "");
+      inHunk = false;
+      continue;
+    }
+    if (raw.startsWith("--- ") || raw.startsWith("index ") || raw.startsWith("new file mode ") || raw.startsWith("deleted file mode ") || raw.startsWith("similarity index ")) continue;
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+    if (hunk) {
+      lineNumber = Number(hunk[1]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk || file === null) continue;
+    if (raw.startsWith("+")) {
+      added.push({ file, line: lineNumber, text: raw.slice(1) });
+      lineNumber += 1;
+      continue;
+    }
+    if (raw.startsWith(" ")) {
+      lineNumber += 1;
+      continue;
+    }
+  }
+  return added;
+}
+
+/** The findings of a unified diff, one per finding per line. */
+export function scanDiff(diffText) {
+  const findings = [];
+  for (const entry of addedLines(diffText)) {
+    for (const hit of scanLine(entry.text)) {
+      findings.push({ file: entry.file, line: entry.line, rule: hit.rule, detail: hit.detail });
+    }
+  }
+  return findings;
+}
+
+/** Every tracked path, sorted; `null` when this is not a git checkout. */
+export function trackedFiles(root) {
+  const result = spawnSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", maxBuffer: GIT_MAX_BUFFER });
+  if (result.status !== 0) return null;
+  return result.stdout.split("\0").filter(Boolean).sort();
+}
+
+/**
+ * The whole-tree pass — the fallback when no range resolves, and the mode that
+ * makes an allowlist entry provable. A binary container is skipped and counted.
+ */
+export function scanTree(root) {
+  const files = trackedFiles(root);
+  if (files === null) return { ok: false, reason: `${root} is not a git checkout, so no tracked file can be read` };
+  const findings = [];
+  let binary = 0;
+  let unreadable = 0;
+  for (const file of files) {
+    if (BINARY_EXTENSIONS.has(path.extname(file).toLowerCase())) {
+      binary += 1;
+      continue;
+    }
+    let bytes;
+    try {
+      bytes = fs.readFileSync(path.join(root, file));
+    } catch {
+      unreadable += 1;
+      continue;
+    }
+    if (bytes.includes(0)) {
+      binary += 1;
+      continue;
+    }
+    for (const hit of scanText(bytes.toString("utf8"))) findings.push({ file, ...hit });
+  }
+  return { ok: true, scanned: files.length, skipped: binary + unreadable, binary, unreadable, findings };
+}
+
+/** `git <args>` in `root`, trimmed, or `null` — injected so the preference order
+ *  stays testable without a repository. */
+function defaultGitQuery(root, args) {
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+/**
+ * Which range to judge: the explicit flag, then the upstream merge-base, then
+ * `origin/main`'s, then the whole tracked tree. A candidate whose merge-base is
+ * HEAD adds no line — judging it would scan nothing and pass — so it falls
+ * through to the next candidate and, when none has anything to add, to the
+ * whole tree. The last step is deliberate —
+ * a shallow CI clone and a hook that cannot prove its refs both land here, and
+ * scanning everything is the fail-closed answer, not a skip.
+ */
+export function resolveRange({ root = ".", explicit, gitQuery = defaultGitQuery } = {}) {
+  if (explicit !== undefined) return { ok: true, mode: "range", base: explicit, head: "HEAD", source: "flag" };
+  const head = gitQuery(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  for (const candidate of ["@{upstream}", "origin/main"]) {
+    const revision = gitQuery(root, ["rev-parse", "--verify", "--quiet", candidate]);
+    if (revision === null) continue;
+    const base = gitQuery(root, ["merge-base", "HEAD", candidate]);
+    if (base === null) continue;
+    if (head !== null && base === head) continue;
+    return { ok: true, mode: "range", base, head: "HEAD", source: candidate === "@{upstream}" ? "upstream" : "origin/main" };
+  }
+  return { ok: true, mode: "tree", base: null, head: "HEAD", source: "tree" };
+}
+
+/** The unified diff of a range, or `null` when git cannot produce one. */
+function collectDiff(root, base, head) {
+  const result = spawnSync(
+    "git",
+    ["-C", root, "diff", "--no-color", "--unified=0", "--no-renames", "--no-ext-diff", base, head],
+    { encoding: "utf8", maxBuffer: GIT_MAX_BUFFER },
+  );
+  if (result.status !== 0) return null;
+  return result.stdout;
+}
+
+/** The allowlist's shape, as a reason or `null`. */
+export function allowlistFault(value) {
+  if (!Array.isArray(value)) return "is not an array of entries";
+  for (const entry of value) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return "carries an entry that is not an object";
+    if (typeof entry.path !== "string" || entry.path.trim() === "") return "carries an entry with no path";
+    if (typeof entry.rule !== "string" || entry.rule.trim() === "") return "carries an entry with no rule";
+    if (entry.rule !== "*" && !RULES.includes(entry.rule)) return `names "${entry.rule}", which is not a shipped rule`;
+    if (typeof entry.reason !== "string" || entry.reason.trim() === "") return "carries an entry with no reason";
+  }
+  return null;
+}
+
+/** Read and validate the allowlist. A malformed file is an error, never silence. */
+export function loadAllowlist(root, allowlistRel = DEFAULT_ALLOWLIST_REL) {
+  const file = path.join(root, allowlistRel);
+  const named = reportPath(allowlistRel);
+  if (!fs.existsSync(file)) return { entries: [], errors: [], file: null };
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return { entries: [], errors: [`${named} is not valid JSON: ${error.message}`], file };
+  }
+  const fault = allowlistFault(parsed);
+  if (fault !== null) return { entries: [], errors: [`${named} ${fault}`], file };
+  return { entries: parsed, errors: [], file };
+}
+
+/** A root-relative path as the report spells it, on every platform. */
+const reportPath = (relative) => String(relative).split(path.sep).join("/");
+
+/** `**` crosses a path separator, `*` alone does not, `?` is one character. */
+function globToRegExp(glob) {
+  let out = "^";
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index];
+    if (char === "*") {
+      if (glob[index + 1] === "*") {
+        out += ".*";
+        index += 1;
+      } else {
+        out += "[^/]*";
+      }
+    } else if (char === "?") out += "[^/]";
+    else out += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`${out}$`);
+}
+
+const pathMatches = (glob, file) => globToRegExp(String(glob)).test(String(file));
+
+/** Split the findings into what an entry narrows and what stands. */
+export function applyAllowlist(findings, entries) {
+  const kept = [];
+  const allowlisted = [];
+  for (const finding of findings) {
+    const entry = entries.find(
+      (candidate) =>
+        (candidate.rule === "*" || candidate.rule === finding.rule) && pathMatches(candidate.path, finding.file),
+    );
+    if (entry) allowlisted.push({ ...finding, entry });
+    else kept.push(finding);
+  }
+  return { kept, allowlisted };
+}
+
+/** An entry that narrows nothing is a finding of its own (whole-tree mode only):
+ *  it is the check that keeps the allowlist from rotting into silence. */
+export function staleEntries(entries, findings, allowlistRel = DEFAULT_ALLOWLIST_REL) {
+  const stale = [];
+  for (const entry of entries) {
+    const matched = findings.some(
+      (finding) => (entry.rule === "*" || entry.rule === finding.rule) && pathMatches(entry.path, finding.file),
+    );
+    if (!matched) {
+      stale.push({
+        file: reportPath(allowlistRel),
+        line: null,
+        rule: "allowlist-stale",
+        detail: `${entry.path} matches no finding${entry.rule === "*" ? "" : ` of rule ${entry.rule}`}`,
+      });
+    }
+  }
+  return stale;
+}
+
+const label = (finding) => (finding.line === null ? finding.file : `${finding.file}:${finding.line}`);
+
+/** The fixed text block: allowlisted hits (visible, never silent), findings, the
+ *  tally, the verdict. */
+export function report({ root, mode, base, head, scanned, skipped, binary, unreadable, allowlisted, findings, entries }) {
+  const scope =
+    mode === "range"
+      ? `range ${String(base).slice(0, 7)}..${String(head).slice(0, 7)}`
+      : `whole tree at ${String(head).slice(0, 7)}`;
+  const counted = mode === "range" ? `${scanned} added line(s) scanned` : `${scanned} tracked file(s)`;
+  const skips = skipped > 0 ? ` · ${skipped} skipped (${binary} binary, ${unreadable} unreadable)` : "";
+  const lines = [
+    `secret-scan — ${counted} · ${scope}${skips} · allowlist ${entries.length} entry(ies) · root: ${root}`,
+  ];
+  for (const hit of allowlisted) lines.push(`ALLOWLISTED ${label(hit)} — ${hit.rule}`);
+  for (const finding of findings) lines.push(`FINDING ${label(finding)} — ${finding.rule}: ${finding.detail}`);
+  lines.push(`secret-scan: ${findings.length} finding(s) · ${allowlisted.length} allowlisted`);
+  lines.push(`verdict: ${findings.length === 0 ? "PASS" : "FAIL"}`);
+  return lines.join("\n");
+}
+
+function parseArgs(argv) {
+  const options = { root: null, base: null, all: false, json: false, allowlist: DEFAULT_ALLOWLIST_REL };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--root") {
+      const value = argv[index + 1];
+      if (value === undefined) usage("--root needs a directory");
+      options.root = path.resolve(value);
+      index += 1;
+    } else if (arg === "--base") {
+      const value = argv[index + 1];
+      if (value === undefined) usage("--base needs a revision");
+      options.base = value;
+      index += 1;
+    } else if (arg === "--allowlist") {
+      const value = argv[index + 1];
+      if (value === undefined) usage("--allowlist needs a path, relative to the root");
+      options.allowlist = value;
+      index += 1;
+    } else if (arg === "--all") options.all = true;
+    else if (arg === "--json") options.json = true;
+    else usage(`unknown argument ${arg}`);
+  }
+  if (options.all && options.base !== null) usage("--all and --base are mutually exclusive");
+  return options;
+}
+
+/** The scan, as data: the caller decides what to print and which exit it earns. */
+export function inspect({ root = resolveRoot(), base = null, all = false, allowlist = DEFAULT_ALLOWLIST_REL } = {}) {
+  if (root === null || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    return { ok: false, reason: `${root ?? process.cwd()} is not a directory` };
+  }
+  if (trackedFiles(root) === null) {
+    return { ok: false, reason: `${root} is not a git checkout, so no tracked file can be read` };
+  }
+  const allowlistFile = loadAllowlist(root, allowlist);
+  if (allowlistFile.errors.length > 0) return { ok: false, reason: allowlistFile.errors.join("; ") };
+
+  const range = all ? { mode: "tree", base: null, head: "HEAD" } : resolveRange({ root, explicit: base ?? undefined });
+  let raw = [];
+  let scanned = 0;
+  let skipped = 0;
+  let binary = 0;
+  let unreadable = 0;
+  if (range.mode === "range") {
+    const diff = collectDiff(root, range.base, range.head);
+    if (diff === null) return { ok: false, reason: `--base ${range.base} does not resolve to a diff range in ${root}` };
+    const lines = addedLines(diff);
+    scanned = lines.length;
+    raw = scanDiff(diff);
+  } else {
+    const tree = scanTree(root);
+    if (!tree.ok) return { ok: false, reason: tree.reason };
+    scanned = tree.scanned;
+    skipped = tree.skipped;
+    binary = tree.binary;
+    unreadable = tree.unreadable;
+    raw = tree.findings;
+  }
+
+  const added = range.mode === "tree" ? staleEntries(allowlistFile.entries, raw, allowlist) : [];
+  const narrowed = applyAllowlist(raw, allowlistFile.entries);
+  return {
+    ok: true,
+    mode: range.mode,
+    base: range.base,
+    head: range.head,
+    scanned,
+    skipped,
+    binary,
+    unreadable,
+    entries: allowlistFile.entries,
+    findings: [...narrowed.kept, ...added],
+    allowlisted: narrowed.allowlisted,
+  };
+}
+
+function main(argv) {
+  const options = parseArgs(argv);
+  const root = options.root ?? resolveRoot();
+  if (root === null) usage(`${process.cwd()} is not inside a git checkout, so no tracked file can be read`);
+  const result = inspect({ root, base: options.base, all: options.all, allowlist: options.allowlist });
+  if (!result.ok) usage(result.reason);
+
+  const verdict = result.findings.length === 0 ? "PASS" : "FAIL";
+  if (options.json) {
+    process.stdout.write(
+      `${JSON.stringify({
+        schema: SCHEMA,
+        verdict,
+        mode: result.mode,
+        base: result.base,
+        head: result.head,
+        scanned: result.scanned,
+        skipped: result.skipped,
+        allowlist: result.entries.length,
+        allowlisted: result.allowlisted.map(({ file, line, rule }) => ({ file, line, rule })),
+        findings: result.findings.map(({ file, line, rule, detail }) => ({ file, line, rule, detail })),
+      })}\n`,
+    );
+  } else {
+    process.stdout.write(`${report({ root, ...result })}\n`);
+  }
+  return verdict === "PASS" ? 0 : 1;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exit(main(process.argv.slice(2)));
+}

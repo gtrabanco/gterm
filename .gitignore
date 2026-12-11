@@ -2,3 +2,18 @@
 Cargo.lock.orig
 *.DS_Store
 .direnv/
+
+# agentic-workflow scaffold (init-workspace 2026-12-11)
+.agentic-workflow/hooks/runner.local
+.pi/.telemetry/
+.agentic-workflow/archive/
+# Ignore every .serena tree (tool-local state); version ONLY the root project
+# config. Serena's own .serena/.gitignore keeps cache and per-dev overrides local.
+**/.serena/
+!.serena/
+.serena/*
+!.serena/project.yml
+.worktrees/
+.pi/.session-*
+.pi-web/
+.agentic-workflow/index/
