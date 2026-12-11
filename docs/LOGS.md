@@ -51,3 +51,10 @@ Entries are appended in chronological order. Each entry records what the session
 
 → Next: /clear (or your agent's context reset) is now safe — the session is captured
   · resume later → `GTERM_PTY_TRACE=1 ./target/release/gterm` en la máquina del usuario, tipear `ssh -v`, pasar /tmp/gterm-pty.log + gterm.log
+## 2026-12-11T17:41:00Z — main — manual
+
+- **Commits:** 3 (`1bf85d9f…e9420725`)
+
+- **Files:** docs/LOGS.md
+
+- **Summary:** Diagnóstico y corrección del freeze de gterm (egui RwLock re-entry), build stamp anti-binarios stale, SSH dialog UX, y instrumentación GTERM_PTY_TRACE para diagnóstico de ssh en pestaña local.
