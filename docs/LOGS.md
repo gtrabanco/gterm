@@ -65,4 +65,12 @@ Entries are appended in chronological order. Each entry records what the session
 - **Files:** —
 - **Summary:** Diagnóstico y corrección del freeze de gterm (egui RwLock re-entry), build stamp anti-binarios stale, SSH dialog UX, y instrumentación GTERM_PTY_TRACE para diagnóstico de ssh en pestaña local.
 
+---
+## 2026-12-11T18:00Z — main — auto
+- **Commits:** 2 (branch `warp-redesign`, no merged yet)
+- **Files:** `crates/gterm-core/src/config.rs`, `crates/gterm/src/app.rs`, `crates/gterm/src/main.rs`
+- **Summary:** Diagnóstico del freeze post-render — la GUI se dibuja pero queda con cursor de carga. El log mostraba frames 1-10 rápidos y luego silencio; se añadió instrumentación para pinchar el punto exacto: heartbeat de `logic()` (distingue ui bloqueado de bucle muerto), auto-`sample` macOS en stalls >500ms, y modo `GTERM_MINIMAL=1` para bisección de chrome vs core. Se confirmaron: el bug no es el PTY pipe (el harness de la Mac del usuario confirma 5.9ms, RSS plano), no es DA1 (guarded), no es la escritura (writer thread). Sospecha: interacción egui/panel con eventos de ventana o startup de zsh en los frames 11-59.
+- **Decisions:** Mantener el freeze en debug activo — es la prioridad #1. Todo el trabajo de la rama `warp-redesign` (34 commits, chrome + freeze fixes) debe pasar por validación de usuario antes de continuar con roadmap (splits, keybindings, themes). El modo `GTERM_MINIMAL` es la bisección clave: si funciona con minimal y no con chrome completo, el bug está en top bar/sidebar/file view; si cuelga en ambos, el problema es más profundo (wgpu/egui/ventana).
+- **Next:** El usuario ejecuta `GTERM_DEBUG=1 GTERM_MINIMAL=1 ./target/release/gterm 2>gterm.log` en su Mac, reporta beats vs frames, y si se produce un gterm-stall.txt con el stack exacto. Con eso se localiza el punto y se aplica el fix preciso.
+
 --- session-captured ---
