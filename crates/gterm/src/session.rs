@@ -189,6 +189,7 @@ impl Session {
     }
 
     pub fn write_pty(&self, data: &[u8]) {
+        Self::pty_trace("in", data);
         if let Some(p) = &self.pty {
             let _ = p.write(data);
         }
@@ -205,7 +206,41 @@ impl Session {
         }
     }
 
-    /// Drain background channels into the parser, within a per-call byte
+    /// Byte-level PTY trace when GTERM_PTY_TRACE=1: appends direction (`in` =
+/// towards the shell, `out` = from it), byte count and an escaped head of
+/// each chunk to /tmp/gterm-pty.log. Off by default; the fastest way to see
+/// whether a child's output (ssh, vim) ever reaches the parser or dies
+/// between process, pipe and render.
+fn pty_trace(dir: &str, chunk: &[u8]) {
+    use std::io::Write;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("GTERM_PTY_TRACE").is_some()) {
+        return;
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/gterm-pty.log")
+    else {
+        return;
+    };
+    let head: String = chunk
+        .iter()
+        .take(80)
+        .map(|b| match b {
+            b'\\' => "\\\\".to_string(),
+            b'\n' => "\\n".to_string(),
+            b'\r' => "\\r".to_string(),
+            b'\x1b' => "\\e".to_string(),
+            0x20..=0x7e => (*b as char).to_string(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect();
+    let _ = writeln!(f, "[{dir} {:>6}] {head}", chunk.len());
+    let _ = f.flush();
+}
+
+/// Drain background channels into the parser, within a per-call byte
     /// budget so an endless producer cannot lock the UI thread. Returns the
     /// commands that finished this frame (autosuggestion history).
     pub fn drain(&mut self) -> Vec<String> {
@@ -219,6 +254,7 @@ impl Session {
                     let Some(chunk) = self.out_pipe.recv() else {
                         break;
                     };
+                    Self::pty_trace("out", &chunk);
                     if chunk.is_empty() {
                         // EOF marker: the reader thread finished.
                         self.dead = true;
