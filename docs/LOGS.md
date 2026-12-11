@@ -64,3 +64,5 @@ Entries are appended in chronological order. Each entry records what the session
 - **Commits:** 0
 - **Files:** —
 - **Summary:** Diagnóstico y corrección del freeze de gterm (egui RwLock re-entry), build stamp anti-binarios stale, SSH dialog UX, y instrumentación GTERM_PTY_TRACE para diagnóstico de ssh en pestaña local.
+
+--- session-captured ---
