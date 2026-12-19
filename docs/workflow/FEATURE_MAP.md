@@ -1,0 +1,37 @@
+# Feature map
+
+> **Seeded at bootstrap, maintained by the lane's docs step.** One row per
+> user-facing flow, seeded from the repository evidence (README §Status,
+> `crates/gterm/src/app.rs`); every unit that adds, changes or removes a
+> user-facing flow updates its row in the same change.
+
+Why this exists: the repository is judged by the jobs it does for its users,
+and a flow nobody can name is a flow nobody can verify. The map is the
+shortest answer to what exists, how a user reaches it, and what evidence
+demonstrates it.
+
+A row whose evidence cell is empty is the honest state of a flow nobody has
+verified yet: write it `none — <why>` rather than leaving a placeholder, and
+let the lane's docs step earn the evidence later. The evidence driver for this
+project is **manual**: captures are produced by the owner on the Mac (the
+sandbox cannot run the GUI), so an `artifact: screenshot` criterion fails
+closed with `manual:` until the owner attaches the capture.
+
+## The map
+
+```text
+feature-map@1
+```
+
+| flow | what-exists | how-a-user-reaches-it | evidence | status |
+|---|---|---|---|---|
+| Local zsh pane with OSC 133 blocks | a working shell session whose output is grouped into blocks with headers | open gterm → shell starts via ZDOTDIR shim | `cargo test -p gterm-pty -- --ignored` live PTY smoke test; owner capture on the Mac (`manual:`) | shipped |
+| Per-block copy menu | copy a block's output, command, or both; rerun the command | click a block → popup menu | unit tests pin copy/rerun behavior in `crates/gterm-core/src/blocks/tests.rs`; owner capture (`manual:`) | shipped |
+| Git branch + dirty badge | each block shows the branch and dirty state active at prompt time | automatic, from `133;A;git=branch:dirty` metadata | `git_metadata_attached_to_blocks`, `prompt_metadata_carries_cwd_and_git_into_blocks` (`crates/gterm-core/src/blocks/tests.rs`) | shipped |
+| Mouse line selection + copy | select lines with the mouse, copy the selection | drag over output → ⌘C | owner capture (`manual:` — no automated test pins selection) | shipped |
+| Scrollback + live resize | ring-buffer scrollback with stable absolute line numbers; window resize keeps the grid glued | scroll / resize the window | `wrap_and_scrollback`, `grid_text_range_and_eviction` (`crates/gterm-core/src/term/tests.rs`) | shipped |
+| SSH exec into block output | run a remote command and get its output as a regular block with copy/rerun | SSH dialog → exec a command | `crates/gterm-ssh` unit tests; owner capture (`manual:`) | shipped |
+| sftp drag & drop upload | drop a file onto the window → background upload with progress | drag a file from Finder onto the gterm window | `crates/gterm-ssh/src/client.rs` upload task; owner capture (`manual:`) | shipped |
+| Config via TOML | optional `~/.config/gterm/config.toml`; missing file = working defaults, values clamped | create/edit the config file | `crates/gterm-core/src/config.rs` unit tests (defaults + clamping) | shipped |
+| Tabs / splits | not built — v0.3 scope | — | roadmap #8 | planned |
+| Configurable keybindings | not built — phase 2 scope | — | roadmap #10 | planned |

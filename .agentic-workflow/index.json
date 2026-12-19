@@ -1,0 +1,6 @@
+{
+  "provider": {
+    "preset": "default"
+  },
+  "paths": ["docs", "AGENTS.md", "README.md"]
+}
