@@ -589,7 +589,11 @@ function parseArgs(argv) {
       index += 1;
     } else if (arg === "--all") options.all = true;
     else if (arg === "--json") options.json = true;
-    else usage(`unknown argument ${arg}`);
+    else if (!arg.startsWith("-")) {
+      // git invokes `pre-push <remote-name> <remote-url>` and the runner
+      // forwards its argv; positionals carry no scan option, so they are
+      // ignored. Unknown flags remain a usage error.
+    } else usage(`unknown argument ${arg}`);
   }
   if (options.all && options.base !== null) usage("--all and --base are mutually exclusive");
   return options;

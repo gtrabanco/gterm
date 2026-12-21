@@ -20,9 +20,9 @@ reads the right context before acting.
 | Task | Required docs |
 |---|---|
 | Any code change | `docs/architecture/ARCHITECTURE.md`, `AGENTS.md` §Architecture |
-| New feature / planning / sequencing | `docs/features/ROADMAP.md` (§ Features), `docs/features/_TEMPLATE/SPEC.md` |
+| New feature / planning / sequencing | `docs/ROADMAP.md` (§ Features), `docs/features/_TEMPLATE/SPEC.md` |
 | Feature design — capability & integration closure | `docs/CAPABILITIES.md` *(the capability inventory; extended whenever a feature introduces one)* |
-| A fix | `docs/fix/_TEMPLATE/SPEC.md`, `docs/features/ROADMAP.md` (§ Fixes), `docs/fix/README.md` (§ Active) |
+| A fix | `docs/fix/_TEMPLATE/SPEC.md`, `docs/ROADMAP.md` (§ Fixes) |
 | A small change without the full workflow — the minimal route | `docs/workflow/LOCAL_MODE.md` *(the fast path for a one-file fix or a docs repair)* |
 | Project identity, deployment, license & policies | the **Project charter** section (below) — read before any design or plan |
 | Acceptance criteria & review passes per surface | `docs/workflow/VERIFICATION_CRITERIA.md` *(the project's criteria catalogue; extended only with a recorded decision)* |
@@ -31,9 +31,15 @@ reads the right context before acting.
 | Cross-session memory | Engram, the workflow's memory substrate *(provisioned; the save/recall protocol is `unit-lane`'s `references/MEMORY.md`)* |
 | Frozen repository knowledge | `docs/workflow/REPOSITORY_STATE.md` *(written by discovery/resolution; consumed by workflow roles)* |
 | Architectural constraints | `docs/architecture/ARCHITECTURAL_INVARIANTS.md` *(AI-001 core purity, AI-002 UI-no-IO)* |
+| UI / visual system | [`docs/frontend/DESIGN.md`](docs/frontend/DESIGN.md) *(the v0.3 Warp-look surface: principles, tokens, block/overlay patterns)* |
+| i18n / translations / locales | [`docs/frontend/I18N.md`](docs/frontend/I18N.md) *(es/en planned — rules for the first localized surface; dictionaries in the UI crate)* |
 | LSP navigation & diagnostics | Serena *(provisioned 2026-12-11: markdown, json, yaml, rust; the committed `.serena/project.yml` carries the list)* |
 | Session journal / resuming work | `docs/LOGS.md` *(written by `/log-session`; the fragment carrier is installed under `.agentic-workflow/journal/`)* |
 | Forge issue/PR conventions | `README.md` §Roadmap + forge milestones v0.1–v0.4; this guide's §Workflow conventions |
+| Workflow conventions the skills read | [`docs/workflow/WORKFLOW_CONVENTIONS.md`](docs/workflow/WORKFLOW_CONVENTIONS.md) *(read before your first task; the guide is a map into it)* |
+| Test economy, gate wall and runtime matrix | [`docs/workflow/TEST_ECONOMY.md`](docs/workflow/TEST_ECONOMY.md) *(the project's declared wall, fail-closed selective gate, runtime portability subset, audited concurrency, coverage baseline/clamp and type-check step)* |
+| Loading ladder and host byte ceilings | [`docs/workflow/LOADING.md`](docs/workflow/LOADING.md) *(read before adding always-loaded guide bytes; the host truncates the whole AGENTS.md chain at 32,768 bytes)* |
+| Where secrets are stored | the **Secrets** subsection of the **Project charter** (below) — a project fact, never a credential |
 
 ## Project charter
 
@@ -134,6 +140,13 @@ the owner answered directly, the rest dated assumptions:
 - **API posture:** `safer-API — validate and reject misuse at the boundary;
   errors typed with thiserror at the crate boundary (config values clamped
   not rejected, known_hosts MITM rejection, typed SSH errors)`
+- **Secrets (asked 2026-12-19, issue #937):** `none — no secrets are stored,
+  collected or transmitted by gterm; SSH credentials live in the user's own
+  ssh-agent/known_hosts and are read from the environment, never from the
+  repo`. The `.gitignore` carries the standard `# START: Secrets` declaration
+  block (.env shapes and key material stay out of the tree by construction; a
+  declared path found Tracked is the fail-closed `secret-declared-path-tracked`
+  finding). No canaries are declared (`secretsScan.canaries` stays `[]`).
 
 **Verification-criteria catalogue.** What "done" means *at this project*,
 beyond the workflow's generic baseline — lives in
@@ -155,10 +168,10 @@ The single source of truth for what every agentic-workflow skill does first and
 always honors — **referenced** by the skills instead of restated in each one.
 
 **Discovery (always first).** Before acting, read: this guide + the **documentation
-map** above, the **roadmap** (`docs/features/ROADMAP.md` — its `## Features`
-table), and the template(s) or recent artifacts for the task at hand. Never
-assume paths or formats; if a doc is missing, say so and fall back to these
-conventions rather than guessing.
+map** above, the **roadmap** (`docs/ROADMAP.md` — its `## Features` and
+`## Fixes` tables), and the template(s) or recent artifacts for the task at
+hand. Never assume paths or formats; if a doc is missing, say so and fall back
+to these conventions rather than guessing.
 
 **Shell-tool discipline (re-decided every turn).** Manual invocation runs
 `bun` before `node` and search runs `rg` before `grep`; both stay legitimate
@@ -297,12 +310,15 @@ cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && ca
 ```
 
 **Gate receipt.** The lane runs the gate through `runner gate-receipt run` —
-this project declares **no gate script** (`none → no receipt`): the lane runs
-the gate command directly and the unit carries no gate receipt. A `scripts/`
-gate wrapper is future work if the owner asks for one.
+the producer is this project's gate script, which speaks the handshake (one
+`steps[]` row per command): `bash scripts/local-gate.mjs`. It writes a
+`local-gate-result@1` document when invoked with `--json <path>` and exits
+with the gate's own exit code. The rule the receipt carries, and its six
+fields, are owned by `skills/pre-execution-review/references/LEDGERS.md`
+§The producer.
 
 ```text
-gate receipt | none → no receipt
+gate receipt | scripts/local-gate.mjs (writes a `local-gate-result@1` document when invoked with --json <path>)
 ```
 
 **Gate integrity floor.**
@@ -448,7 +464,7 @@ layer for a change is stated in its SPEC.
 ## Feature workflow
 
 Features produce one `SPEC.md` (from `docs/features/_TEMPLATE/SPEC.md`),
-registered in the `## Features` table of `docs/features/ROADMAP.md`. The lane flow:
+registered in the `## Features` table of `docs/ROADMAP.md`. The lane flow:
 
 1. **Unit doc** — create `docs/features/<NN>-<slug>/SPEC.md` from the template
 2. **Triage** — the lane conductor (`/unit-lane` / `workflow-status`) returns a

@@ -133,5 +133,13 @@ else
   cases=$((cases + 1)); pass "the runner carries no detection rule"
 fi
 
+# ── 8. git pre-push positional args are tolerated, never a usage error ────
+# Git invokes `pre-push <remote-name> <remote-url>` and the runner forwards
+# its argv; the scanner must ignore those positionals and scan the push range.
+rm -f "$project/app.env" && git_ add -A && git_ commit -q -m 'chore: remove the leak'
+out=$("$bash_bin" "$runner" --root "$project" --base "$base" origin git@github.com:example/project.git 2>&1); status=$?
+check "$status" 0 "pre-push positional args do not break the scan"
+contains "$out" "verdict: PASS" "the positional-arg run still prints its verdict"
+
 printf '\n%d case(s), %d failure(s)\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]

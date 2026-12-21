@@ -1,0 +1,7 @@
+{
+  "passes": {
+    "default": {
+      "model": "auto"
+    }
+  }
+}
