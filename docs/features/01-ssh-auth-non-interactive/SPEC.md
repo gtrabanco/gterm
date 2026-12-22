@@ -190,6 +190,7 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
 | E3 | `bash scripts/local-gate.mjs --json /tmp/gterm-gate-p1.json` (head db6a0da) | 0 | gate PASSED (3 steps): 27 gterm-core, 2 gterm-pty (+1 @ignored), 5 gterm-ssh, 5 `auth_policy` | leg 1 |
 | E4 | `agentic_workflow_diff_guard(base 4b167fb, unit 01)` | 0 | 393 lines / 8 files, budget 400/8, `breach: false` | leg 1 |
 | E5 | manual: password host first try from the dialog (OB-4, S4) | not run | sandbox cannot run the GUI — owner verifies on the Mac | owner pending |
+| E6 | `bash scripts/local-gate.mjs --json /tmp/gterm-gate-leg3.json` (head 6350ac3, after F1 fix) | 0 | gate PASSED (3 steps): 27 gterm-core, 2 gterm-pty (+1 @ignored), 5 gterm-ssh, 5 `auth_policy`; diff guard 398/400, 8/8 files | leg 3 |
 
 ## Log
 
