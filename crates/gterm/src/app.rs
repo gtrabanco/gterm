@@ -7,7 +7,7 @@ use egui::{Align2, Color32, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, V
 
 use gterm_core::{BlockState, PtyResponse, Term, TermEvent};
 use gterm_pty::PtySession;
-use gterm_ssh::{SshClient, SshEvent, SshOp};
+use gterm_ssh::{SshClient, SshCredentials, SshEvent, SshOp};
 
 use crate::theme::{GlyphMetrics, Theme, measure};
 
@@ -50,6 +50,9 @@ pub struct GtermApp {
     ssh: Option<SshClient>,
     ssh_events: Option<Receiver<SshEvent>>,
     ssh_dest_input: String,
+    /// Masked password field of the connect dialog. The value is handed to
+    /// gterm-ssh and never shown in the status window (invariant #4).
+    ssh_password_input: String,
     ssh_cmd_input: String,
     ssh_connect_open: bool,
     ssh_status: Vec<String>,
@@ -102,6 +105,7 @@ impl GtermApp {
             ssh: None,
             ssh_events: None,
             ssh_dest_input: String::new(),
+            ssh_password_input: String::new(),
             ssh_cmd_input: String::new(),
             ssh_connect_open: false,
             ssh_status: Vec::new(),
@@ -569,6 +573,14 @@ impl GtermApp {
                             self.ssh_connect();
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("password");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ssh_password_input)
+                                .password(true)
+                                .hint_text("optional — keys and agent are tried first"),
+                        );
+                    });
                     if let Some((sent, total)) = self.ssh_progress {
                         let frac = if total > 0 {
                             sent as f32 / total as f32
@@ -639,9 +651,17 @@ impl GtermApp {
                 return;
             }
         };
+        let password = std::mem::take(&mut self.ssh_password_input);
+        let credentials = SshCredentials {
+            password: if password.is_empty() {
+                None
+            } else {
+                Some(password)
+            },
+        };
         let (tx, rx) = channel();
         self.ssh_events = Some(rx);
-        self.ssh = Some(SshClient::start(target, tx));
+        self.ssh = Some(SshClient::start(target, credentials, tx));
         self.ssh_status.clear();
         self.ssh_connect_open = false;
     }

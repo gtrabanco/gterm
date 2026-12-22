@@ -14,8 +14,16 @@ use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::auth::{AuthFailure, AuthPolicy, failure_message_after_attempts};
 use crate::target::ResolvedTarget;
 
+/// Credentials gathered by the connect dialog for one connection.
+#[derive(Debug, Clone, Default)]
+pub struct SshCredentials {
+    /// `None` when the user left the password field empty: the auth flow then
+    /// reports "no password configured" instead of trying an empty password.
+    pub password: Option<String>,
+}
 #[derive(Debug, Clone)]
 pub enum SshEvent {
     Connected,
@@ -116,8 +124,14 @@ pub struct SshClient {
 
 impl SshClient {
     /// Connects asynchronously and starts serving ops. Connection progress
-    /// and later events arrive on `events`.
-    pub fn start(target: ResolvedTarget, events: Sender<SshEvent>) -> Self {
+    /// and later events arrive on `events`. `credentials` carries the password
+    /// the connect dialog collected; the UI never contacts the host itself
+    /// (invariant #4).
+    pub fn start(
+        target: ResolvedTarget,
+        credentials: SshCredentials,
+        events: Sender<SshEvent>,
+    ) -> Self {
         let (op_tx, op_rx) = tokio_mpsc::unbounded_channel();
         let thread = std::thread::Builder::new()
             .name("gterm-ssh".to_string())
@@ -128,7 +142,7 @@ impl SshClient {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(async move {
-                    if let Err(e) = run(target, op_rx, events.clone()).await {
+                    if let Err(e) = run(target, credentials, op_rx, events.clone()).await {
                         let _ = events.send(SshEvent::Error(e));
                         let _ = events.send(SshEvent::Closed);
                     }
@@ -157,6 +171,7 @@ impl Drop for SshClient {
 
 async fn run(
     target: ResolvedTarget,
+    credentials: SshCredentials,
     mut op_rx: tokio_mpsc::UnboundedReceiver<SshOp>,
     events: Sender<SshEvent>,
 ) -> Result<(), String> {
@@ -175,7 +190,7 @@ async fn run(
         .await
         .map_err(|e| format!("connect: {e}"))?;
 
-    authenticate(&mut session, &target, &home).await?;
+    authenticate(&mut session, &target, &home, &credentials).await?;
 
     let _ = events.send(SshEvent::Connected);
 
@@ -210,12 +225,22 @@ async fn authenticate(
     session: &mut client::Handle<ClientHandler>,
     target: &ResolvedTarget,
     home: &str,
+    credentials: &SshCredentials,
 ) -> Result<(), String> {
+    // The cap counts authentication attempts that actually reached the server.
+    // Local misses (no agent, a missing or passphrase-protected key file) cost
+    // nothing, so a user with no password and no keys still gets a "no password
+    // configured" message instead of a spurious "too many attempts".
+    let mut policy = AuthPolicy::default();
+
     // 1. ssh-agent identities.
     if let Ok(mut agent) = AgentClient::connect_env().await
         && let Ok(identities) = agent.request_identities().await
     {
         for identity in identities {
+            if !policy.attempt() {
+                break;
+            }
             let hash = session
                 .best_supported_rsa_hash()
                 .await
@@ -247,6 +272,9 @@ async fn authenticate(
             Ok(k) => k,
             Err(_) => continue, // missing or passphrase-protected
         };
+        if !policy.attempt() {
+            break;
+        }
         let hash = session
             .best_supported_rsa_hash()
             .await
@@ -264,10 +292,132 @@ async fn authenticate(
             return Ok(());
         }
     }
-    Err(format!(
-        "no authentication method worked for {}@{}:{}",
-        target.user, target.host, target.port
+
+    // 3. Password, when the dialog supplied one. The value never leaves this
+    //    function: it is not logged and never echoed into the status window.
+    let has_password = credentials
+        .password
+        .as_deref()
+        .is_some_and(|p| !p.is_empty());
+    let mut password_denied = false;
+    if has_password {
+        let password = credentials.password.as_deref().unwrap_or_default();
+        if password_phase(session, target, password, &mut policy).await?
+            == PasswordOutcome::Accepted
+        {
+            return Ok(());
+        }
+        password_denied = true;
+    }
+
+    // 4. keyboard-interactive: one server prompt, one answer, never a loop.
+    //    A password host whose password was wrong already said so; only ask the
+    //    server this question once, and only while an attempt remains.
+    let mut keyboard_rejected = false;
+    match keyboard_interactive_phase(session, target, credentials, &mut policy).await? {
+        KeyboardOutcome::Accepted => return Ok(()),
+        KeyboardOutcome::Rejected => keyboard_rejected = true,
+        KeyboardOutcome::NoBudget => {}
+    }
+
+    let last_failure = if password_denied {
+        AuthFailure::WrongPassword
+    } else if keyboard_rejected {
+        AuthFailure::KeyboardInteractiveUnsupported
+    } else {
+        AuthFailure::NoPasswordConfigured
+    };
+
+    Err(failure_message_after_attempts(
+        Some(last_failure),
+        policy.attempts_used(),
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordOutcome {
+    Accepted,
+    Denied,
+}
+
+/// Runs the password method once, consuming one attempt. Retrying the same
+/// password is pointless — the server would reject it again — so a denial ends
+/// the phase and the caller reports "wrong password" instead of looping.
+async fn password_phase(
+    session: &mut client::Handle<ClientHandler>,
+    target: &ResolvedTarget,
+    password: &str,
+    policy: &mut AuthPolicy,
+) -> Result<PasswordOutcome, String> {
+    if !policy.attempt() {
+        return Ok(PasswordOutcome::Denied);
+    }
+    let result = session
+        .authenticate_password(target.user.clone(), password)
+        .await
+        .map_err(|e| format!("auth: {e}"))?;
+    if result.success() {
+        return Ok(PasswordOutcome::Accepted);
+    }
+    Ok(PasswordOutcome::Denied)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardOutcome {
+    Accepted,
+    /// The server offered the method and the exchange did not succeed — or it
+    /// never offered it, which russh reports as an immediate auth failure.
+    Rejected,
+    /// The attempt budget was already spent; the method was never tried.
+    NoBudget,
+}
+
+/// Keyboard-interactive with a one-shot prompt (S2): the first info-request is
+/// answered once with the password, and a follow-up request is refused instead
+/// of re-prompting. A server that never offers the method answers `Failure`.
+async fn keyboard_interactive_phase(
+    session: &mut client::Handle<ClientHandler>,
+    target: &ResolvedTarget,
+    credentials: &SshCredentials,
+    policy: &mut AuthPolicy,
+) -> Result<KeyboardOutcome, String> {
+    if !policy.attempt() {
+        return Ok(KeyboardOutcome::NoBudget);
+    }
+    let mut response = session
+        .authenticate_keyboard_interactive_start(target.user.clone(), None)
+        .await
+        .map_err(|e| format!("auth: {e}"))?;
+    let mut answered = 0usize;
+    loop {
+        match response {
+            russh::client::KeyboardInteractiveAuthResponse::Success => {
+                return Ok(KeyboardOutcome::Accepted);
+            }
+            russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Ok(KeyboardOutcome::Rejected);
+            }
+            russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                if answered >= policy.keyboard_interactive_prompts_left() {
+                    // One-shot: refuse further prompts rather than looping.
+                    return Ok(KeyboardOutcome::Rejected);
+                }
+                let Some(password) = credentials.password.as_deref() else {
+                    return Ok(KeyboardOutcome::Rejected);
+                };
+                answered += 1;
+                // The password is the only secret we hold, so it answers every
+                // prompt in the one exchange (a server asking for user then
+                // password gets the password for both; the username prompt is
+                // normally answered by the server itself).
+                let responses: Vec<String> = prompts.iter().map(|_| password.to_string()).collect();
+                response = session
+                    .authenticate_keyboard_interactive_respond(responses)
+                    .await
+                    .map_err(|e| format!("auth: {e}"))?;
+            }
+        }
+    }
 }
 
 async fn exec(
