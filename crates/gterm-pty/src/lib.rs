@@ -1,10 +1,9 @@
 //! PTY session management plus the ZDOTDIR shim that injects the gterm
 //! shell integration without touching the user's dotfiles.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -54,11 +53,17 @@ pub fn write_shim(dir: &PathBuf, orig_zdotdir: &str) -> std::io::Result<PathBuf>
 }
 
 /// A running local shell session. Owns the PTY master; the reader thread
-/// streams output chunks over `out_tx` (invariant #4: no I/O on the UI
-/// thread). Writes are cheap mutex-guarded calls, safe from the UI thread.
+/// streams output chunks over `out_tx` and a dedicated writer thread drains
+/// `in_tx` into the PTY (invariant #4: no I/O, not even writes, can ever
+/// block the UI thread — a `write_all` against a full tty input buffer
+/// froze the window on the first keystroke when a stuck shell stopped
+/// reading). Writes from the app are cheap channel sends, never blocking:
+/// an unbounded std channel buffers keystrokes even while the writer is
+/// stalled.
 pub struct PtySession {
     pty: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Handle to the writer thread; dropped on `Drop` to end that loop.
+    in_tx: std::sync::mpsc::Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -104,7 +109,17 @@ impl PtySession {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+
+        // Writer thread: the only place that touches the PTY input side.
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for chunk in in_rx {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
 
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -123,17 +138,15 @@ impl PtySession {
 
         Ok(Self {
             pty: pair.master,
-            writer: Arc::new(Mutex::new(writer)),
+            in_tx,
             child,
         })
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
-        self.writer
-            .lock()
-            .map_err(|_| "writer poisoned".to_string())?
-            .write_all(data)
-            .map_err(|e| e.to_string())
+        self.in_tx
+            .send(data.to_vec())
+            .map_err(|_| "pty writer gone".to_string())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {

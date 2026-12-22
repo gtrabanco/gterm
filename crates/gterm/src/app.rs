@@ -27,10 +27,6 @@ pub struct GtermApp {
     cwd: String,
     /// Manual selection: (abs_line_start, abs_line_end), inclusive.
     selection: Option<(u64, u64)>,
-    /// Hidden focused text field that keeps the OS IME alive (dead keys,
-    /// accented chars) while the terminal owns the keyboard.
-    ime_buffer: String,
-    ime_host: Option<egui::Id>,
 
     /// Vertical layout for this frame: absolute end-line of every block;
     /// rows below a boundary shift down one GAP (the margin between boxes).
@@ -94,8 +90,6 @@ impl GtermApp {
             last_shown_title: String::new(),
             cwd: String::new(),
             selection: None,
-            ime_buffer: String::new(),
-            ime_host: None,
             frame_boundaries: Vec::new(),
             block_started: std::collections::HashMap::new(),
             block_duration: std::collections::HashMap::new(),
@@ -284,7 +278,6 @@ impl eframe::App for GtermApp {
         self.paint_block_chrome(&ctx, rect, rows as usize);
         self.render_block_menu(&ctx);
         self.handle_mouse(&ctx, ui, rect, rows as usize);
-        self.render_ime_host(ui, &ctx);
         self.ssh_ui(&ctx);
 
         if self.title != self.last_shown_title {
@@ -691,9 +684,12 @@ impl GtermApp {
 impl GtermApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         // Terminal owns the keyboard unless another widget (SSH fields) has
-        // focus; the hidden IME host counts as the terminal's own focus.
+        // focus. No hidden IME-host TextEdit here: a focused TextEdit routes
+        // every macOS KeyDown through AppKit IME, which hung the window on
+        // the first keystroke; egui delivers printable chars as plain
+        // `Event::Text` so typing needs no focused widget.
         let focused = ctx.memory(|m| m.focused());
-        let terminal_owns_keys = focused.is_none() || focused == self.ime_host;
+        let terminal_owns_keys = focused.is_none();
         if self.ssh_connect_open || !terminal_owns_keys {
             return;
         }
@@ -796,49 +792,6 @@ impl GtermApp {
         }
     }
 
-    /// Hidden, focused single-line field. Its only job is to hold keyboard
-    /// focus so macOS enables the IME (dead keys, accented composition) and
-    /// egui emits `Event::Ime(Commit)` for composed text. It is rendered
-    /// offscreen (`constrain(false)`, or egui clamps it back into view) and
-    /// with a fully transparent caret so nothing is visible; the terminal
-    /// consumed the raw events earlier in the frame and whatever lands in
-    /// the field is discarded next frame.
-    fn render_ime_host(&mut self, _ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.ssh_connect_open {
-            return;
-        }
-        let focused = ctx.memory(|m| m.focused());
-        let owns = focused.is_none() || focused == self.ime_host;
-        if !owns {
-            return;
-        }
-        self.ime_buffer.clear();
-        let ime_buffer = &mut self.ime_buffer;
-        let out = egui::Area::new(Id::unique("gterm-ime-area"))
-            .order(egui::Order::Background)
-            .fixed_pos(egui::pos2(-400.0, -400.0))
-            .constrain(false)
-            .show(ctx, |ui| {
-                // Belt and braces: even offscreen, nothing of this widget
-                // should ever be paintable.
-                ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
-                ui.visuals_mut().text_cursor.blink = false;
-                ui.visuals_mut().selection.stroke = Stroke::NONE;
-                ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
-                egui::TextEdit::singleline(ime_buffer)
-                    .id_salt("gterm-ime-host")
-                    .frame(egui::Frame::NONE)
-                    .desired_width(2.0)
-                    .show(ui)
-            });
-        let host_id = out.inner.response.response.id;
-        let refocus = focused.is_none() || focused == Some(host_id);
-        self.ime_host = Some(host_id);
-        if refocus {
-            ctx.memory_mut(|m| m.request_focus(host_id));
-        }
-    }
-
     fn handle_mouse(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: Rect, rows: usize) {
         let m = self.metrics;
         let response = ui.interact(rect, Id::unique("gterm-canvas"), Sense::CLICK | Sense::DRAG);
@@ -846,16 +799,16 @@ impl GtermApp {
         if response.clicked() {
             // A click on the open menu's area must not reach the canvas:
             // check whether the pointer is over a higher-layer widget first.
-            let over_menu = ctx.input(|i| {
-                i.pointer
-                    .interact_pos()
-                    .map(|p| {
-                        ctx.layer_id_at(p)
-                            .map(|l| l.order == Order::Tooltip)
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-            });
+            // Two SEPARATE, non-nested lock acquisitions: reading the pointer
+            // inside `ctx.input` and calling `ctx.layer_id_at` in the same
+            // closure would re-enter `RwLock<ContextImpl>` (write held by
+            // `input`, read requested by `layer_id_at`) on this same thread —
+            // a self-deadlock that parked the main thread in
+            // `__psynch_cvwait` on the first pointer interaction.
+            let over_menu = ctx
+                .input(|i| i.pointer.interact_pos())
+                .and_then(|p| ctx.layer_id_at(p))
+                .is_some_and(|l| l.order == Order::Tooltip);
             if !over_menu {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let hit = self
