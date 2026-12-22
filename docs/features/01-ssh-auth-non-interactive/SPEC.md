@@ -202,12 +202,13 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
 - **P1** — 2026-12-22 05:55, worktree `.worktrees/01-ssh-auth-non-interactive` (branch `feat/01-ssh-auth-non-interactive`), pre-spec, unit doc, decisions ledger drafted; triage + relay packet recorded · next: owner relay decision, then P1 hand-off.
 - **D1** — 2026-12-22, owner decision (ask_user 84555957): relay legs chosen for execution — leg 1 = implement P1, leg 2 = coherence review + final duties; recorded in `decisions.md` (D3) and the packet's `status.md` (`State: Active`).
 - **P1** — 2026-12-23, leg 1 implemented S1–S4: `auth.rs` decision domain, `client.rs` `authenticate()` (agent → identity files → password → one-shot keyboard-interactive), `SshCredentials` through `SshClient::start`, masked password field in `app.rs`. Tests first: red (E2) then green (E3). Receipt current at db6a0da · next: leg 2
+- **P1** — 2026-12-23, leg 3 fixed F1 (`6350ac3`): `PasswordOutcome::NoBudget` leaves the honest kind `AttemptsExhausted` when the budget was spent before the password phase; evidence E6; stale OB-2 phantom-test citation corrected · next: leg 4 re-review
 
 ## Next
 
 Relay seam resolved (owner, 2026-12-22): **relay legs**. Leg 1 delivered P1 (commits `22588cd`, `319b173`); the final review is pending and leg 2 carries it plus the closing duties. The lane resumes through the packet's `status.md` baton.
 
-→ Next: leg 2 — fresh-context coherence review of the relay result, then push the branch, open the PR with `Closes #2` and the unit doc as verification record, post the `/review-change` receipt at the PR head, record `Review: receipt current at <40-hex>[ · pr <url>]`, run `runner relay check 01-ssh-auth-non-interactive` to PASS, and write `State: Complete`.
+→ Next: leg 4 — fresh-context re-review (attempt 2 of 3) of the F1 correction (`6350ac3`, `91a567a`), then the closing duties: open the PR with `Closes #2` and the unit doc as verification record, post the `/review-change` receipt at the PR head, record `Review: receipt current at <40-hex>[ · pr <url>]`, run `runner relay check 01-ssh-auth-non-interactive` to PASS, and write `State: Complete`.
 
 ## References
 
