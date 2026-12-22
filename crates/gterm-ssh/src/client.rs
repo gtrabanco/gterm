@@ -14,7 +14,9 @@ use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::auth::{AuthFailure, AuthPolicy, failure_message_after_attempts};
+use crate::auth::{
+    AuthFailure, AuthPolicy, MAX_KEYBOARD_INTERACTIVE_PROMPTS, failure_message_after_attempts,
+};
 use crate::target::ResolvedTarget;
 
 /// Credentials gathered by the connect dialog for one connection.
@@ -323,7 +325,7 @@ async fn authenticate(
     let last_failure = if password_denied {
         AuthFailure::WrongPassword
     } else if keyboard_rejected {
-        AuthFailure::KeyboardInteractiveUnsupported
+        AuthFailure::KeyboardInteractiveRefused
     } else {
         AuthFailure::NoPasswordConfigured
     };
@@ -365,8 +367,8 @@ async fn password_phase(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyboardOutcome {
     Accepted,
-    /// The server offered the method and the exchange did not succeed — or it
-    /// never offered it, which russh reports as an immediate auth failure.
+    /// The server offered the method and the exchange did not succeed — a
+    /// refusal, or a second prompt the one-shot rule will not answer.
     Rejected,
     /// The attempt budget was already spent; the method was never tried.
     NoBudget,
@@ -398,18 +400,17 @@ async fn keyboard_interactive_phase(
                 return Ok(KeyboardOutcome::Rejected);
             }
             russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                if answered >= policy.keyboard_interactive_prompts_left() {
-                    // One-shot: refuse further prompts rather than looping.
+                if answered >= MAX_KEYBOARD_INTERACTIVE_PROMPTS {
+                    // One-shot: a second prompt is refused, never answered.
                     return Ok(KeyboardOutcome::Rejected);
                 }
                 let Some(password) = credentials.password.as_deref() else {
                     return Ok(KeyboardOutcome::Rejected);
                 };
                 answered += 1;
-                // The password is the only secret we hold, so it answers every
-                // prompt in the one exchange (a server asking for user then
-                // password gets the password for both; the username prompt is
-                // normally answered by the server itself).
+                // One prompt, one answer: the password is the only secret we
+                // hold (a server asking for user then password is unusual; the
+                // username is sent up front).
                 let responses: Vec<String> = prompts.iter().map(|_| password.to_string()).collect();
                 response = session
                     .authenticate_keyboard_interactive_respond(responses)

@@ -2,16 +2,17 @@
 //! and how a failure is named to the user. Pure logic — no I/O, so it is
 //! unit-testable without an SSH server.
 
-/// Maximum number of authentication attempts per connection. Three is the
-/// conventional allowance (OpenSSH's `NumberOfPasswordPrompts` is 3); the cap
-/// guarantees a wrong credential can never spin in a silent loop.
+/// Maximum number of authentication attempts that reach the server. Three is
+/// the conventional allowance (OpenSSH's `NumberOfPasswordPrompts` is 3); the
+/// cap guarantees a wrong credential can never spin in a silent loop.
 pub const MAX_AUTH_ATTEMPTS: usize = 3;
 
 /// How many keyboard-interactive info-requests a single login may answer.
 /// One-shot by design: the server asks once, we answer once, we never re-prompt.
 pub const MAX_KEYBOARD_INTERACTIVE_PROMPTS: usize = 1;
 
-/// The reason an authentication attempt did not succeed.
+/// The reason an authentication attempt did not succeed. Each kind has its own
+/// status text, so "no password configured" never reads as "wrong password".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailure {
     /// No password was supplied for this connection and no key-based method
@@ -19,8 +20,9 @@ pub enum AuthFailure {
     NoPasswordConfigured,
     /// A password was supplied and the server rejected it.
     WrongPassword,
-    /// The server offered keyboard-interactive but the flow did not complete.
-    KeyboardInteractiveUnsupported,
+    /// The server offered keyboard-interactive but the exchange did not
+    /// complete — including a second prompt, which the one-shot rule refuses.
+    KeyboardInteractiveRefused,
     /// Every allowed attempt was used without success.
     AttemptsExhausted,
 }
@@ -30,8 +32,6 @@ pub enum AuthFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthPolicy {
     pub max_attempts: usize,
-    pub keyboard_interactive_single_shot: bool,
-    pub max_keyboard_interactive_prompts: usize,
     used: usize,
 }
 
@@ -39,8 +39,6 @@ impl Default for AuthPolicy {
     fn default() -> Self {
         Self {
             max_attempts: MAX_AUTH_ATTEMPTS,
-            keyboard_interactive_single_shot: true,
-            max_keyboard_interactive_prompts: MAX_KEYBOARD_INTERACTIVE_PROMPTS,
             used: 0,
         }
     }
@@ -61,25 +59,14 @@ impl AuthPolicy {
     pub fn attempts_used(&self) -> usize {
         self.used
     }
-
-    /// Whether a further keyboard-interactive info-request may be answered.
-    pub fn keyboard_interactive_prompts_left(&self) -> usize {
-        if self.keyboard_interactive_single_shot {
-            self.max_keyboard_interactive_prompts
-        } else {
-            usize::MAX
-        }
-    }
 }
 
-/// Short copy naming the failure kind — the phrase the status window shows.
+/// Short copy naming the failure kind.
 pub fn failure_kind_line(failure: AuthFailure) -> &'static str {
     match failure {
         AuthFailure::NoPasswordConfigured => "no password configured",
         AuthFailure::WrongPassword => "wrong password",
-        AuthFailure::KeyboardInteractiveUnsupported => {
-            "keyboard-interactive authentication refused"
-        }
+        AuthFailure::KeyboardInteractiveRefused => "keyboard-interactive authentication refused",
         AuthFailure::AttemptsExhausted => "too many authentication attempts",
     }
 }
@@ -94,7 +81,7 @@ pub fn failure_message(failure: AuthFailure) -> String {
         AuthFailure::WrongPassword => {
             "authentication failed: wrong password (user or password incorrect?)".to_string()
         }
-        AuthFailure::KeyboardInteractiveUnsupported => {
+        AuthFailure::KeyboardInteractiveRefused => {
             "authentication failed: keyboard-interactive authentication refused".to_string()
         }
         AuthFailure::AttemptsExhausted => format!(
@@ -103,13 +90,14 @@ pub fn failure_message(failure: AuthFailure) -> String {
     }
 }
 
-/// The final text for a connection that exhausted its attempts: names the last
-/// concrete kind when there is one, otherwise the cap itself (S3).
+/// The text for a connection that ended without success: the last concrete kind
+/// when there is one, plus how many attempts reached the server (S3).
 pub fn failure_message_after_attempts(last: Option<AuthFailure>, attempts: usize) -> String {
     match last {
-        Some(kind) if attempts >= MAX_AUTH_ATTEMPTS => {
-            format!("{} (after {attempts} attempts)", failure_message(kind))
-        }
+        Some(kind) if attempts > 1 => format!(
+            "authentication failed: {} — {attempts} attempts",
+            failure_kind_line(kind)
+        ),
         Some(kind) => failure_message(kind),
         None => failure_message(AuthFailure::AttemptsExhausted),
     }
