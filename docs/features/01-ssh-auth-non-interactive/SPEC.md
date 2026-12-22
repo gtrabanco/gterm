@@ -205,14 +205,14 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
 
 ## Next
 
-Relay seam resolved (owner, 2026-12-22): **relay legs**. Leg 1 = implement phase P1 (tier: cheap) dispatched from the packet; leg 2 = fresh-context coherence review with the final receipt duties. The lane resumes through the packet's `status.md` baton.
+Relay seam resolved (owner, 2026-12-22): **relay legs**. Leg 1 delivered P1 (commits `22588cd`, `319b173`); the final review is pending and leg 2 carries it plus the closing duties. The lane resumes through the packet's `status.md` baton.
 
-→ Next: dispatch leg 1 — `agentic_workflow_dispatch_relay(packet: ".agentic-workflow/relays/01-ssh-auth-non-interactive", leg: "1", cwd: <worktree>)`.
+→ Next: leg 2 — fresh-context coherence review of the relay result, then push the branch, open the PR with `Closes #2` and the unit doc as verification record, post the `/review-change` receipt at the PR head, record `Review: receipt current at <40-hex>[ · pr <url>]`, run `runner relay check 01-ssh-auth-non-interactive` to PASS, and write `State: Complete`.
 
 ## References
 
 - Forge issue #2 — `ssh: input no interactivo = prompt de contraseña infinito` (labels: bug, ssh; milestone v0.2). The PR closes it via `Closes #2`.
-- `docs/ROADMAP.md` § Features row 01 (`ssh-auth-non-interactive`, status `idea`, milestone v0.2 / P1).
+- `docs/ROADMAP.md` § Features row 01 (`ssh-auth-non-interactive`, status `in-progress`, milestone v0.2 / P1).
 - Charter standing requirements: `AGENTS.md` §Project charter (issues #2–#7 v0.2 objective; one-day real use; one revertible commit per step).
 - Pre-spec: `docs/pre-spec/2026-12-22-ssh-auth-non-interactive.md`.
 - Memory: Engram topic `unit/01-ssh-auth-non-interactive/doc`.
