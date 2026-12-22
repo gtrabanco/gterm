@@ -159,7 +159,7 @@ The ledger shape (`obligation-id | authority-source | affected-use-case-or-invar
 | OB-3 | issue #2 (S3) | retry cap with visible error; no silent loop | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt + cap constant test | verified |
 | OB-4 | issue #2 (S4) | password host first-try connect from the dialog | P1 | P1 | gterm-ssh | manual (sandbox cannot run the GUI) | owner manual check recorded as `manual:` in Evidence | planned |
 
-Evidence: OB-1 `AuthFailure`/`failure_message` in `auth.rs` + test `no_password_and_wrong_password_are_different_kinds`; OB-2 `keyboard_interactive_phase` answers one info-request then refuses + test `keyboard_interactive_prompt_is_one_shot`; OB-3 `MAX_AUTH_ATTEMPTS = 3` + the `AuthPolicy::attempt()` gate + tests `retry_cap_is_three_attempts`, `attempts_are_bounded_before_any_network_work`. OB-4 stays `planned`: `manual:` the owner verifies on the Mac.
+Evidence: OB-1 `AuthFailure`/`failure_message` in `auth.rs` + test `no_password_and_wrong_password_are_different_kinds`; OB-2 `keyboard_interactive_phase` answers one info-request then refuses a second (`MAX_KEYBOARD_INTERACTIVE_PROMPTS = 1`), verified by the gate, no dedicated test; OB-3 `MAX_AUTH_ATTEMPTS = 3` + the `AuthPolicy::attempt()` gate + tests `retry_cap_is_three_attempts`, `attempts_are_bounded_before_any_network_work`. OB-4 stays `planned`: `manual:` the owner verifies on the Mac.
 
 ## Triaged steps
 

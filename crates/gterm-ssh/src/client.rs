@@ -302,14 +302,14 @@ async fn authenticate(
         .as_deref()
         .is_some_and(|p| !p.is_empty());
     let mut password_denied = false;
+    let mut password_untried = false;
     if has_password {
         let password = credentials.password.as_deref().unwrap_or_default();
-        if password_phase(session, target, password, &mut policy).await?
-            == PasswordOutcome::Accepted
-        {
-            return Ok(());
+        match password_phase(session, target, password, &mut policy).await? {
+            PasswordOutcome::Accepted => return Ok(()),
+            PasswordOutcome::Denied => password_denied = true,
+            PasswordOutcome::NoBudget => password_untried = true,
         }
-        password_denied = true;
     }
 
     // 4. keyboard-interactive: one server prompt, one answer, never a loop.
@@ -326,6 +326,8 @@ async fn authenticate(
         AuthFailure::WrongPassword
     } else if keyboard_rejected {
         AuthFailure::KeyboardInteractiveRefused
+    } else if password_untried {
+        AuthFailure::AttemptsExhausted
     } else {
         AuthFailure::NoPasswordConfigured
     };
@@ -340,6 +342,8 @@ async fn authenticate(
 enum PasswordOutcome {
     Accepted,
     Denied,
+    /// The budget was spent by earlier methods; the password was never tried.
+    NoBudget,
 }
 
 /// Runs the password method once, consuming one attempt. Retrying the same
@@ -352,7 +356,7 @@ async fn password_phase(
     policy: &mut AuthPolicy,
 ) -> Result<PasswordOutcome, String> {
     if !policy.attempt() {
-        return Ok(PasswordOutcome::Denied);
+        return Ok(PasswordOutcome::NoBudget);
     }
     let result = session
         .authenticate_password(target.user.clone(), password)
