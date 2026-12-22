@@ -154,10 +154,12 @@ The ledger shape (`obligation-id | authority-source | affected-use-case-or-invar
 
 | obligation-id | authority-source | affected-use-case-or-invariant | phase | task | implementation-owner | validator | required-evidence | status |
 |---|---|---|---|---|---|---|---|---|
-| OB-1 | issue #2 (S1) | no-password vs wrong-password distinguishable in tab status | P1 | P1 | gterm-ssh + app | `bash scripts/local-gate.mjs` | gate receipt + failure-kind decision code | planned |
-| OB-2 | issue #2 (S2) | keyboard-interactive single-shot prompt | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt | planned |
-| OB-3 | issue #2 (S3) | retry cap with visible error; no silent loop | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt + cap constant test | planned |
+| OB-1 | issue #2 (S1) | no-password vs wrong-password distinguishable in tab status | P1 | P1 | gterm-ssh + app | `bash scripts/local-gate.mjs` | gate receipt + failure-kind decision code | verified |
+| OB-2 | issue #2 (S2) | keyboard-interactive single-shot prompt | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt | verified |
+| OB-3 | issue #2 (S3) | retry cap with visible error; no silent loop | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt + cap constant test | verified |
 | OB-4 | issue #2 (S4) | password host first-try connect from the dialog | P1 | P1 | gterm-ssh | manual (sandbox cannot run the GUI) | owner manual check recorded as `manual:` in Evidence | planned |
+
+Evidence per row: OB-1 `crates/gterm-ssh/src/auth.rs` (`AuthFailure`, `failure_message`) + test `auth_policy.rs::no_password_and_wrong_password_are_different_kinds`; OB-2 `keyboard_interactive_phase` answers one info-request then refuses further prompts + test `keyboard_interactive_prompt_is_one_shot`; OB-3 `MAX_AUTH_ATTEMPTS = 3` and the `AuthPolicy::attempt()` gate + tests `retry_cap_is_three_attempts`, `attempts_are_bounded_before_any_network_work`. OB-4 stays `planned`: `manual:` the sandbox cannot run the GUI — the dialog's masked password field reaches `SshClient::start` over the channel API (`app.rs` `ssh_ui` / `ssh_connect`) and the owner verifies on the Mac.
 
 ## Triaged steps
 
@@ -180,6 +182,16 @@ relay-seam: ask (relay.seam; absent = relays) — the question stays open
 relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charter → docs/features/01-ssh-auth-non-interactive/SPEC.md) · ASK the owner: relay legs, or inline `/execute-phase 01-ssh-auth-non-interactive P1` · STOP for the answer · on "relay" set `State: Active` in .agentic-workflow/relays/01-ssh-auth-non-interactive/status.md then agentic_workflow_dispatch_relay(packet: ".agentic-workflow/relays/01-ssh-auth-non-interactive", leg: "1") as the final action · legs: 2 = 1 phases + 1 coherence review · final duty (coherence-review leg): push the branch, open the PR with `Closes #<issue>` and the unit doc as verification record, post the `/review-change` receipt at the PR head, record `Review: receipt current at <40-hex>[ · pr <url>]`, and run `runner relay check 01-ssh-auth-non-interactive` to PASS before writing `State: Complete`
 ```
 
+## Evidence
+
+| id | what was run | exit | observed | verified-by |
+|---|---|---|---|---|
+| E1 | `cargo test --workspace` (baseline, main @ e5063d1) | 0 | 27 gterm-core + 2 gterm-pty (+1 @ignored live smoke) + 5 gterm-ssh passed | lane bootstrap |
+| E2 | `cargo test -p gterm-ssh` with `crates/gterm-ssh/tests/auth_policy.rs` written before the implementation | 1 | `error[E0432]: unresolved import gterm_ssh::auth` — the pinned tests were red before the code existed | leg 1 |
+| E3 | `bash scripts/local-gate.mjs --json /tmp/gterm-gate-p1.json` (head 22588cd) | 0 | gate: PASSED (3 steps) — fmt, clippy `-D warnings`, test: 27 gterm-core + 2 gterm-pty (+1 @ignored) + 5 gterm-ssh unit + 5 `auth_policy` | leg 1 |
+| E4 | `agentic_workflow_diff_guard(base 4b167fb, unit 01)` | 0 | 371 lines / 5 files, additions 361, deletions 10, budget 400/8, `breach: false` | leg 1 |
+| E5 | manual: password host first try from the connect dialog (OB-4, S4) | not run | sandbox cannot run the GUI — the owner verifies on the Mac | owner pending |
+
 ## Log
 
 - **L1** — 2026-12-22, the request, verbatim:
@@ -189,6 +201,7 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
 - **E1** — 2026-12-22, `cargo test --workspace` (baseline, main @ e5063d1) · exit 0 · 27 gterm-core + 2 gterm-pty (+1 @ignored live smoke) + 5 gterm-ssh passed.
 - **P1** — 2026-12-22 05:55, worktree `.worktrees/01-ssh-auth-non-interactive` (branch `feat/01-ssh-auth-non-interactive`), pre-spec, unit doc, decisions ledger drafted; triage + relay packet recorded · next: owner relay decision, then P1 hand-off.
 - **D1** — 2026-12-22, owner decision (ask_user 84555957): relay legs chosen for execution — leg 1 = implement P1, leg 2 = coherence review + final duties; recorded in `decisions.md` (D3) and the packet's `status.md` (`State: Active`).
+- **P1** — 2026-12-23, leg 1 implemented S1–S4: new `crates/gterm-ssh/src/auth.rs` (the decision domain — `MAX_AUTH_ATTEMPTS = 3`, `AuthFailure` kinds, stable copy); `client.rs` `authenticate()` now runs agent → identity files → password → one-shot keyboard-interactive, every failure ends as visible status text naming its kind; `SshCredentials` carries the dialog password through `SshClient::start`; `app.rs` gained the masked password field. Tests first: `crates/gterm-ssh/tests/auth_policy.rs` red (E2) then green (E3). Gate receipt current at 22588cd; diff guard 371/400 (E4) · next: leg 2
 
 ## Next
 

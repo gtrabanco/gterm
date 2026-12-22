@@ -16,7 +16,7 @@ is deliberately folder-free — the thin row is the idea).
 
 | NN | Slug | Status | Depends on | Summary |
 |----|------|--------|------------|---------|
-| 01 | ssh-auth-non-interactive | idea | | issue #2 — ssh: non-interactive input loops on the password prompt forever |
+| 01 | ssh-auth-non-interactive | in-progress | | issue #2 — ssh: non-interactive input loops on the password prompt forever |
 | 02 | ssh-remote-interactive-pty | idea | 01 | issue #3 — ssh: remote interactive session (PTY channel), not just exec |
 | 03 | ssh-connection-state | idea | | issue #4 — ssh: visible and honest connection state in the tab |
 | 04 | input-focus-after-overlays | idea | | issue #5 — input focus returns after UI actions (close menu, open tab, search) |
