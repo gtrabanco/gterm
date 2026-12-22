@@ -188,10 +188,13 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
   ```
 - **E1** — 2026-12-22, `cargo test --workspace` (baseline, main @ e5063d1) · exit 0 · 27 gterm-core + 2 gterm-pty (+1 @ignored live smoke) + 5 gterm-ssh passed.
 - **P1** — 2026-12-22 05:55, worktree `.worktrees/01-ssh-auth-non-interactive` (branch `feat/01-ssh-auth-non-interactive`), pre-spec, unit doc, decisions ledger drafted; triage + relay packet recorded · next: owner relay decision, then P1 hand-off.
+- **D1** — 2026-12-22, owner decision (ask_user 84555957): relay legs chosen for execution — leg 1 = implement P1, leg 2 = coherence review + final duties; recorded in `decisions.md` (D3) and the packet's `status.md` (`State: Active`).
 
 ## Next
 
-Owner decision on the triage's relay seam (relay legs or inline `/execute-phase 01-ssh-auth-non-interactive P1`), then the P1 hand-off.
+Relay seam resolved (owner, 2026-12-22): **relay legs**. Leg 1 = implement phase P1 (tier: cheap) dispatched from the packet; leg 2 = fresh-context coherence review with the final receipt duties. The lane resumes through the packet's `status.md` baton.
+
+→ Next: dispatch leg 1 — `agentic_workflow_dispatch_relay(packet: ".agentic-workflow/relays/01-ssh-auth-non-interactive", leg: "1", cwd: <worktree>)`.
 
 ## References
 
