@@ -187,8 +187,8 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
 | id | what was run | exit | observed | verified-by |
 |---|---|---|---|---|
 | E2 | `cargo test -p gterm-ssh` before the implementation existed | 1 | `error[E0432]` — the pinned `auth_policy` tests were red first | leg 1 |
-| E3 | `bash scripts/local-gate.mjs --json /tmp/gterm-gate-p1.json` (head 57d377c) | 0 | gate PASSED (3 steps): 27 gterm-core, 2 gterm-pty (+1 @ignored), 5 gterm-ssh, 5 `auth_policy` | leg 1 |
-| E4 | `agentic_workflow_diff_guard(base 4b167fb, unit 01)` | 0 | 399 lines / 8 files, budget 400/8, `breach: false` | leg 1 |
+| E3 | `bash scripts/local-gate.mjs --json /tmp/gterm-gate-p1.json` (head db6a0da) | 0 | gate PASSED (3 steps): 27 gterm-core, 2 gterm-pty (+1 @ignored), 5 gterm-ssh, 5 `auth_policy` | leg 1 |
+| E4 | `agentic_workflow_diff_guard(base 4b167fb, unit 01)` | 0 | 393 lines / 8 files, budget 400/8, `breach: false` | leg 1 |
 | E5 | manual: password host first try from the dialog (OB-4, S4) | not run | sandbox cannot run the GUI — owner verifies on the Mac | owner pending |
 
 ## Log
@@ -200,7 +200,7 @@ relay-next: create .agentic-workflow/relays/01-ssh-auth-non-interactive/ (charte
 - **E1** — 2026-12-22, `cargo test --workspace` (baseline, main @ e5063d1) · exit 0 · 27 gterm-core + 2 gterm-pty (+1 @ignored live smoke) + 5 gterm-ssh passed.
 - **P1** — 2026-12-22 05:55, worktree `.worktrees/01-ssh-auth-non-interactive` (branch `feat/01-ssh-auth-non-interactive`), pre-spec, unit doc, decisions ledger drafted; triage + relay packet recorded · next: owner relay decision, then P1 hand-off.
 - **D1** — 2026-12-22, owner decision (ask_user 84555957): relay legs chosen for execution — leg 1 = implement P1, leg 2 = coherence review + final duties; recorded in `decisions.md` (D3) and the packet's `status.md` (`State: Active`).
-- **P1** — 2026-12-23, leg 1 implemented S1–S4: `auth.rs` decision domain, `client.rs` `authenticate()` (agent → identity files → password → one-shot keyboard-interactive), `SshCredentials` through `SshClient::start`, masked password field in `app.rs`. Tests first: red (E2) then green (E3). Receipt current at 57d377c · next: leg 2
+- **P1** — 2026-12-23, leg 1 implemented S1–S4: `auth.rs` decision domain, `client.rs` `authenticate()` (agent → identity files → password → one-shot keyboard-interactive), `SshCredentials` through `SshClient::start`, masked password field in `app.rs`. Tests first: red (E2) then green (E3). Receipt current at db6a0da · next: leg 2
 
 ## Next
 
