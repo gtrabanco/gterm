@@ -50,7 +50,7 @@ pub enum SshEvent {
     Closed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SshOp {
     Exec(String),
     /// Open a remote interactive session: a PTY (`cols`×`rows`) plus a shell

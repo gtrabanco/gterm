@@ -81,10 +81,10 @@ What the change touches beyond its own files:
 
 | Surface or consumer | Wiring this unit delivers | Status |
 |---------------------|--------------------------|--------|
-| `gterm-ssh` shell channel | enables `request_pty` + `request_shell` over the existing client loop; session events/input/resize travel the existing op/events channels (D1) | lands in P1 |
-| `gterm` keyboard path | enables raw byte forwarding to the session while active (D5) | lands in P1 |
-| `gterm` resize path | enables `window_change` on grid resize while a session is open (D4) | lands in P1 |
-| `gterm-core` BlockTracker | enabled: `set_bracketing_enabled` gate over the heuristic pass (D2) | lands in P1 |
+| `gterm-ssh` shell channel | enables `request_pty` + `request_shell` over the existing client loop; session events/input/resize travel the existing op/events channels (D1) | done — P1 (`5e7351c`, 7 loopback tests) |
+| `gterm` keyboard path | enables raw byte forwarding to the session while active (D5) | done — P2 (`session::SessionWindow::forward_keys`, tests) |
+| `gterm` resize path | enables `window_change` on grid resize while a session is open (D4) | done — P2 (`SessionWindow::on_resize` + grid-resize call site) |
+| `gterm-core` BlockTracker | enabled: `set_bracketing_enabled` gate over the heuristic pass (D2) | done — P2 (gate + session block + alt-screen, 5 tests) |
 
 ## Non-functional requirements
 
@@ -153,7 +153,7 @@ Phases `P1, P2, …`, smallest first; execution through `execute-phase` hand-off
   - Relevant files: crates/gterm-ssh/src/client.rs, crates/gterm-ssh/src/lib.rs, crates/gterm-ssh/src/session_tests.rs, crates/gterm-ssh/Cargo.toml, Cargo.lock, crates/gterm/src/app.rs
 - P2 — app wiring + core gate: `set_bracketing_enabled` on BlockTracker (default true, additive; used around the session window in `drain_ssh`), app session state (start/input/resize/end forwarding, status lines "session started"/"session closed", reconnect path pre-filled), klick-free key forwarding while active, `window_change` on grid resize, one session block opened at start and closed at end with rerun disabled for it (validator: `bash scripts/local-gate.mjs` exits 0)
   (Implements: S1, S3, S4, S5)
-  - Relevant files: crates/gterm/src/app.rs, crates/gterm-core/src/blocks/mod.rs, crates/gterm-core/src/blocks/tests.rs
+  - Relevant files: crates/gterm/src/app.rs, crates/gterm/src/session.rs, crates/gterm-core/src/blocks/mod.rs, crates/gterm-core/src/blocks/tests.rs, crates/gterm/src/main.rs, crates/gterm-ssh/src/client.rs
 - P3 — verification and docs retirement: run the acceptance rows below into the Evidence table, retire the stale "exec-only" prose in `ARCHITECTURE.md` and `README.md`, settle roadmap row 02 to `done`, open the PR with `Closes #3` (validator: `rg -c 'exec-only|exec only' docs/architecture/ARCHITECTURE.md README.md` exits 1, i.e. zero matches)
   (Implements: S2, S5)
   - Relevant files: docs/architecture/ARCHITECTURE.md, README.md, docs/ROADMAP.md
@@ -171,11 +171,24 @@ Phases `P1, P2, …`, smallest first; execution through `execute-phase` hand-off
 
 | obligation-id | authority-source | affected-use-case-or-invariant | phase | task | implementation-owner | validator | required-evidence | status |
 |---|---|---|---|---|---|---|---|---|
-| OB-1 | issue #3 (S1) | PTY + shell channel opens on the authenticated connection; stdin forwarded; no re-auth | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt + session lifecycle tests | planned |
-| OB-2 | issue #3 (S2/S5) | vim/htop/fzf usable: no lost keys, no broken redraws | P2 | P2 | gterm app | manual (sandbox cannot run the GUI) | owner manual check recorded as `manual:` in Evidence (S5's machine part = key forwarding test) | planned |
-| OB-3 | issue #3 (S3) | window_change fires on grid resize while session open | P2 | P2 | gterm app | `bash scripts/local-gate.mjs` | gate receipt + resize test | planned |
-| OB-4 | issue #3 (S4) | remote alt-screen like local | P2 | P2 | gterm (core passthrough) | `bash scripts/local-gate.mjs` | gate receipt (existing alt-buffer behavior asserted in app test) | planned |
-| OB-5 | D2 (clef-2) | heuristic bracketing suppressed while session open; one session block; copy/rerun semantics hold | P2 | P2 | gterm-core + app | `bash scripts/local-gate.mjs` | gate receipt + tracker gate tests | planned |
+| OB-1 | issue #3 (S1) | PTY + shell channel opens on the authenticated connection; stdin forwarded; no re-auth | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt + session lifecycle tests | verified (EV-1, `5e7351c`) |
+| OB-2 | issue #3 (S2/S5) | vim/htop/fzf usable: no lost keys, no broken redraws | P2 | P2 | gterm app | manual (sandbox cannot run the GUI) | owner manual check recorded as `manual:` in Evidence (S5's machine part = key forwarding test) | pending owner manual check (EV-5; machine part EV-2/EV-3) |
+| OB-3 | issue #3 (S3) | window_change fires on grid resize while session open | P2 | P2 | gterm app | `bash scripts/local-gate.mjs` | gate receipt + resize test | verified (EV-2; client half `5e7351c`) |
+| OB-4 | issue #3 (S4) | remote alt-screen like local | P2 | P2 | gterm (core passthrough) | `bash scripts/local-gate.mjs` | gate receipt (existing alt-buffer behavior asserted in app test) | verified (EV-3) |
+| OB-5 | D2 (clef-2) | heuristic bracketing suppressed while session open; one session block; copy/rerun semantics hold | P2 | P2 | gterm-core + app | `bash scripts/local-gate.mjs` | gate receipt + tracker gate tests | verified (EV-4) |
+
+### Evidence
+
+| id | obligation | what was run | exit | observed | verified-by |
+|---|---|---|---|---|---|
+| EV-1 | OB-1 | `cargo test -p gterm-ssh` — 7 `session_tests` loopback cases | 0 | 12 unit + 5 auth-policy + 0 doc-tests green; `session_opens_pty_shell_and_forwards_stdin` proves PTY+shell, stdin echo, auths==1 (no re-auth) | E3/E4 (P1) |
+| EV-2 | OB-3 | `cargo test -p gterm` — `session::tests::started_activates_and_resize_only_on_change` + `keys_are_forwarded_only_while_active` | 0 | 4/4 session-window tests green: initial size from grid, `window_change` only on change, no resize after close | P2 test + gate |
+| EV-3 | OB-4 | `cargo test -p gterm-core --lib blocks::tests::remote_alt_screen_passthrough_over_the_session_pipe` + `full_screen_remote_redraw_keeps_primary_region_intact` | 0 | DECSET 1049 surfaces through the pipe, alt-screen state tracks the grid, one session block survives full-screen repaints | P2 test + gate |
+| EV-4 | OB-5 | `cargo test -p gterm-core --lib blocks` — gate + session block cases | 0 | 19 blocks tests green: gate defaults on (additive), disables heuristics only (OSC untouched), one living session block closed at end with `rerun_enabled == false`, exec blocks keep rerun | P2 test + gate |
+| EV-5 | S2/S5 (OB-2) | `manual: owner opens an SSH tab to a host and runs vim/htop/fzf on the Mac` | n/a | **manual: not run in sandbox — no GUI on this host**; machine part (S5 key forwarding + alt-screen redraw) is EV-2/EV-3 | pending owner manual check (OB-2) |
+| EV-6 | all | `bash scripts/local-gate.mjs --json /tmp/gterm-gate02-p2.json` at P2 head | 0 | gate PASSED (3 steps): fmt 1150ms, clippy 7.9s, tests 23.7s | P2 head |
+| EV-7 | docs retirement | `rg -c 'exec-only\|exec only' docs/architecture/ARCHITECTURE.md README.md` | 1 (no matches) | "exec-only" prose retired; ARCHITECTURE gterm-ssh row + README status/architecture/decision §5 now describe the interactive session channel | P3 |
+| EV-8 | roadmap | `docs/ROADMAP.md` row 02 | n/a | row settled to `done` with the PR link at PR open (P3 step) | P3 |
 
 ## Triaged steps
 
@@ -212,6 +225,7 @@ The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: as
 - **E4** — 2026-12-23, `cargo test -p gterm-ssh` · exit 0 · 12 passed + 5 auth-policy integration + 0 doc-tests; the 7 new `session_tests` cases: `session_opens_pty_shell_and_forwards_stdin` (PTY+shell open, stdin echoed back through the channel, auths==1 → no re-auth, D1/OB-1), `second_start_session_is_refused` + `exec_while_session_active_is_refused` (D1 `SessionActive` refusals, first session stays usable), `end_session_reports_closed_and_restores_exec` (D3 close, exec restored on the same connection), `remote_close_reports_session_closed` (server-initiated close → `SessionClosed` unsolicited, connection still serves exec), `resize_while_active_reaches_server` (`window_change` lands remotely, D4/OB-3 client half), `resize_without_session_is_dropped` (honest silent no-op).
 - **E5** — 2026-12-23, `bash scripts/local-gate.mjs --json /tmp/gterm-gate02-p1.json` (P1 head) · exit 0 · gate PASSED (3 steps): fmt 483ms, clippy 11.2s green, tests 88.5s green; `runner diff-guard --base 8118fe1` PASS (314 lines, 5 files of limit 8); `runner relevant-files` exit 0 after L2's list extension.
 - **P2** — 2026-12-23, P1 executed by relay leg 1 · session op/event variants (`StartSession`/`SessionInput`/`SessionResize`/`EndSession` + internal `SessionDied`; `SessionStarted`/`SessionClosed`; session data rides `Output`) + session channel manager (`start_session`/`end_session`: PTY+shell handshake with confirmations consumed in order, dedicated stdin-writer task via `make_writer` (INV-004 pattern), ordered `window_change` through the same select loop, output reader, remote-close watcher reporting through the op loop) + compile-compat `drain_ssh` arms (status-visible "session started"/"session closed"; real wiring = P2) · next: P2 app wiring + core gate (relay leg 2).
+- **P3** — 2026-12-23, P2 executed by relay leg 2 · tests-first RED (`cargo test -p gterm-core --lib blocks` fails to compile naming the missing gate API: `set_bracketing_enabled`, `open_session_block`, `close_session_block`, `Block::rerun_enabled`, `BlockSource::Session`) → implementation: `BlockTracker` gains the additive default-on `set_bracketing_enabled` gate (heuristics only; OSC 133 untouched), `BlockSource::Session` + `open_session_block`/`close_session_block` (one living session block, `rerun_enabled: false`), `alt_screen()` state from `TermEvent::AltScreen`; `crates/gterm/src/session.rs` = pure `SessionWindow` (start op with the grid size, started/closed transitions, resize-on-change only, key forwarding only while active) with 4 tests; app wiring in `app.rs` (SessionStarted opens the block + suspends bracketing + status line, SessionClosed closes + restores, `ssh host` typed at the local prompt starts the session at the current grid size, grid resize forwards `window_change`, keys/remote wheel bytes go to `SshOp::SessionInput` while active, ssh dialog destination pre-filled for reconnect D3, exec input hidden while a session is active, Rerun suppressed for non-rerunnable blocks); `SshOp` gains `PartialEq` for the tests; docs retirement of the stale exec-only prose in `ARCHITECTURE.md`/`README.md`; evidence EV-1..EV-8 written; roadmap row 02 settlement deferred to the PR step · checks: `bash scripts/local-gate.mjs --json /tmp/gterm-gate02-p2.json` exit 0 (fmt 1150ms, clippy 7.9s, tests 23.7s: 4+33+19+5+12 gterm-core/ssh/app tests).
 
 ## Next
 

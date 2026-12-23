@@ -1,6 +1,7 @@
 use gterm_core::Config;
 
 mod app;
+mod session;
 mod theme;
 
 fn config_path() -> Option<std::path::PathBuf> {

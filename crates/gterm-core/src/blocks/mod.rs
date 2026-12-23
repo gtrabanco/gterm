@@ -21,6 +21,9 @@ pub enum BlockState {
 pub enum BlockSource {
     Osc,
     Heuristic,
+    /// The living interactive SSH session region (D2): opened when the
+    /// session starts, closed when it ends, never rerunnable.
+    Session,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +46,9 @@ pub struct Block {
     pub git: Option<GitInfo>,
     /// Working directory reported by the shell at the block's prompt.
     pub cwd: Option<String>,
+    /// Rerun is offered for exec blocks; an interactive session block is a
+    /// living terminal region, not a command that can be replayed (D2/D5).
+    pub rerun_enabled: bool,
 }
 
 impl Block {
@@ -82,6 +88,11 @@ pub struct BlockTracker {
     /// Heuristic mode: last prompt-looking line that became a block boundary.
     heuristic_prompt_abs: Option<u64>,
     saw_osc: bool,
+    /// Heuristic fallback gate (D2): off while an interactive session owns
+    /// the grid. Defaults on so every existing caller brackets as before.
+    bracketing_enabled: bool,
+    /// Whether a DECSET 1049/47/1047 alternate screen is currently up (S4).
+    alt_screen: bool,
 }
 
 struct OpenBlock {
@@ -108,6 +119,33 @@ impl BlockTracker {
             last_prompt_abs: None,
             heuristic_prompt_abs: None,
             saw_osc: false,
+            bracketing_enabled: true,
+            alt_screen: false,
+        }
+    }
+
+    /// Whether the prompt-heuristic fallback may bracket new blocks. OSC 133
+    /// blocks are unaffected by this gate (invariant #3).
+    pub fn bracketing_enabled(&self) -> bool {
+        self.bracketing_enabled
+    }
+
+    /// Whether the grid is on an alternate screen right now (vim, htop). The
+    /// remote alt-screen arrives through the same session pipe as the local
+    /// one (S4) and blocks stay suspended while it is up.
+    pub fn alt_screen(&self) -> bool {
+        self.alt_screen
+    }
+
+    /// Suspend or restore the heuristic fallback. Additive: defaults to true
+    /// on `new`. The app disables it while an interactive SSH session is open
+    /// so remote prompt-looking output cannot create fake blocks (D2).
+    pub fn set_bracketing_enabled(&mut self, enabled: bool) {
+        self.bracketing_enabled = enabled;
+        if enabled {
+            // Resume scanning after the suspended window: the lines that
+            // arrived while off are one living region, not heuristic blocks.
+            self.heuristic_prompt_abs = None;
         }
     }
 
@@ -206,11 +244,12 @@ impl BlockTracker {
                         self.last_prompt_abs = None;
                     }
                 }
-                TermEvent::Title(_) | TermEvent::Cwd(_) | TermEvent::AltScreen(_) => {}
+                TermEvent::AltScreen(up) => self.alt_screen = *up,
+                TermEvent::Title(_) | TermEvent::Cwd(_) => {}
             }
         }
-        // Heuristic pass only when integration is absent.
-        if !self.saw_osc {
+        // Heuristic pass only when integration is absent and the gate is on.
+        if !self.saw_osc && self.bracketing_enabled {
             self.heuristic_pass(grid);
         }
     }
@@ -254,6 +293,42 @@ impl BlockTracker {
         }
     }
 
+    /// Opens the single living session block (D2): called when an interactive
+    /// session starts, with the prompt line the session was typed on as the
+    /// block's start. Returns the block id. Rerun is disabled for it.
+    pub fn open_session_block(&mut self, command: &str, grid: &Grid) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let start_abs = self
+            .last_prompt_abs
+            .unwrap_or_else(|| grid.cursor_abs().saturating_sub(1));
+        let cmd_end_hint = grid.cursor_abs();
+        self.open = Some(OpenBlock {
+            id,
+            start_abs,
+            command: command.to_string(),
+            cmd_end_hint,
+            needs_extraction: false,
+            git: self.last_git.clone(),
+            cwd: self.last_cwd.clone(),
+            source: BlockSource::Session,
+        });
+        id
+    }
+
+    /// Closes the living session block at the current cursor line (D2): the
+    /// session region becomes one copyable block whose text is snapshotted
+    /// at close time. No-op when no session block is open.
+    pub fn close_session_block(&mut self, grid: &Grid) {
+        if let Some(open) = self.open.take()
+            && open.source == BlockSource::Session
+        {
+            let end = grid.cursor_abs().min(grid.last_abs());
+            self.close_block(open, None, end, grid);
+            self.last_prompt_abs = None;
+        }
+    }
+
     /// Close a block. `end_hint` is the absolute line recorded when the
     /// closing event dispatched (133;D or the next 133;A); trailing blank
     /// lines below the real output are trimmed.
@@ -283,6 +358,7 @@ impl BlockTracker {
             source: open.source,
             git: open.git,
             cwd: open.cwd,
+            rerun_enabled: open.source != BlockSource::Session,
         });
     }
 
@@ -343,6 +419,7 @@ impl BlockTracker {
             source: BlockSource::Heuristic,
             git: None,
             cwd: None,
+            rerun_enabled: true,
         });
     }
 }

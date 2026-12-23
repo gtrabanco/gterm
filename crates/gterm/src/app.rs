@@ -9,6 +9,7 @@ use gterm_core::{BlockState, PtyResponse, Term, TermEvent};
 use gterm_pty::PtySession;
 use gterm_ssh::{SshClient, SshCredentials, SshEvent, SshOp};
 
+use crate::session::SessionWindow;
 use crate::theme::{GlyphMetrics, Theme, measure};
 
 pub struct GtermApp {
@@ -55,6 +56,13 @@ pub struct GtermApp {
     ssh_progress: Option<(u64, u64)>,
     /// Block ids created from SSH exec output; their rerun goes to SSH.
     ssh_block_ids: std::collections::HashSet<u64>,
+    /// The live remote interactive session window (D2/D4/D5): owns the
+    /// keyboard and the bracketing gate while a session is open.
+    session: SessionWindow,
+    /// Grid size when the session was started, for the resize check.
+    session_size: (u16, u16),
+    /// The command line the session block shows (``ssh host``).
+    ssh_session_cmd: String,
 }
 
 impl GtermApp {
@@ -105,6 +113,9 @@ impl GtermApp {
             ssh_status: Vec::new(),
             ssh_progress: None,
             ssh_block_ids: std::collections::HashSet::new(),
+            session: SessionWindow::new(),
+            session_size: (cols, rows),
+            ssh_session_cmd: String::new(),
         };
         eprintln!(
             "[gterm] build {} at {}",
@@ -117,6 +128,18 @@ impl GtermApp {
     fn write_pty(&self, data: &[u8]) {
         if let Some(p) = &self.pty {
             let _ = p.write(data);
+        }
+    }
+
+    /// Applies the terminal events that change app state: the title and cwd
+    /// reported by the running program (local shell or remote session).
+    fn note_term_events(&mut self, events: &[TermEvent]) {
+        for ev in events {
+            match ev {
+                TermEvent::Title(t) => self.title = t.clone(),
+                TermEvent::Cwd(uri) => self.cwd = uri.clone(),
+                _ => {}
+            }
         }
     }
 
@@ -160,9 +183,10 @@ impl GtermApp {
 
     fn drain_ssh(&mut self) -> bool {
         let mut changed = false;
-        let Some(rx) = &self.ssh_events else {
+        let Some(rx) = self.ssh_events.take() else {
             return false;
         };
+        let mut disconnected = false;
         loop {
             match rx.try_recv() {
                 Ok(SshEvent::ExecStarted(cmd)) => {
@@ -191,9 +215,14 @@ impl GtermApp {
                     changed = true;
                 }
                 Ok(SshEvent::Output(bytes)) => {
+                    // Session bytes land in the shared grid like a local
+                    // terminal (alt-screen at 1049 included). While the
+                    // session owns the grid the tracker stays quiet: the
+                    // living session block is the only region (D2).
                     self.term.advance(&bytes);
                     let events = self.term.take_events();
                     self.tracker.on_events(&events, self.term.grid());
+                    self.note_term_events(&events);
                     changed = true;
                 }
                 Ok(SshEvent::ExecDone(code)) => {
@@ -220,13 +249,23 @@ impl GtermApp {
                     self.ssh_status.push("connected".to_string());
                     changed = true;
                 }
-                // Session wiring lands in P2; the events are status-visible
-                // already so no session event can arrive silently.
                 Ok(SshEvent::SessionStarted) => {
+                    let id = self.tracker.peek_next_id();
+                    let size = self.session_size;
+                    self.session.on_started(size.0, size.1, id);
+                    let cmd = self.ssh_session_cmd.clone();
+                    self.tracker.open_session_block(&cmd, self.term.grid());
+                    // D2: suppress the heuristic fallback for the session
+                    // window so remote prompt-looking output never brackets.
+                    self.tracker.set_bracketing_enabled(false);
                     self.ssh_status.push("session started".to_string());
                     changed = true;
                 }
                 Ok(SshEvent::SessionClosed) => {
+                    if self.session.on_closed() {
+                        self.tracker.close_session_block(self.term.grid());
+                        self.tracker.set_bracketing_enabled(true);
+                    }
                     self.ssh_status.push("session closed".to_string());
                     changed = true;
                 }
@@ -240,8 +279,14 @@ impl GtermApp {
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
+        }
+        if !disconnected {
+            self.ssh_events = Some(rx);
         }
         changed
     }
@@ -280,6 +325,13 @@ impl eframe::App for GtermApp {
             self.term.resize(cols as usize, rows as usize);
             if let Some(p) = &self.pty {
                 let _ = p.resize(cols, rows);
+            }
+            // D4/S3: the open session's remote PTY follows the window.
+            self.session_size = (cols, rows);
+            if let Some(op) = self.session.on_resize(cols, rows)
+                && let Some(ssh) = &self.ssh
+            {
+                ssh.send(op);
             }
         }
 
@@ -545,7 +597,9 @@ impl GtermApp {
                         ctx.copy_text(block.text.clone().unwrap_or_default());
                         self.block_menu = None;
                     }
-                    if ui.button("Rerun").clicked() {
+                    // D2/OB-5: the living session block is a terminal
+                    // region, not a command — rerun is not offered for it.
+                    if block.rerun_enabled && ui.button("Rerun").clicked() {
                         if self.ssh_block_ids.contains(&id) {
                             if let Some(ssh) = &self.ssh {
                                 ssh.send(SshOp::Exec(block.command.clone()));
@@ -559,6 +613,8 @@ impl GtermApp {
             });
     }
 
+    /// The ssh dialog actions + the status window. Kept apart from the key
+    /// path: the dialog is the only place a session is started for now.
     fn ssh_ui(&mut self, ctx: &egui::Context) {
         if self.ssh_connect_open {
             let mut open = true;
@@ -611,7 +667,7 @@ impl GtermApp {
                             ui.monospace(line);
                         }
                         // Remote exec input while a connection is active.
-                        if self.ssh.is_some() {
+                        if self.ssh.is_some() && !self.session.is_active() {
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.label("ssh $");
@@ -635,6 +691,38 @@ impl GtermApp {
                     });
                 });
         }
+    }
+
+    /// `ssh ...` typed at the local prompt opens the interactive session
+    /// (D3/D5): the command line becomes the session block's label and the
+    /// PTY request carries the current grid size (D4). Typing during the
+    /// round trip is remembered in the local PTY, so the line is typed once.
+    fn maybe_start_session_from_input(&mut self, bytes: &[u8]) {
+        if self.session.is_active() || self.ssh.is_none() || !bytes.contains(&b'\r') {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        // The typed command line: the first line before the Enter.
+        let line = text.split(['\r', '\n']).next().unwrap_or("").trim();
+        let Some(target) = line.strip_prefix("ssh ") else {
+            return;
+        };
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        let (cols, rows) = (
+            self.term.grid().cols() as u16,
+            self.term.grid().rows() as u16,
+        );
+        self.session_size = (cols, rows);
+        self.ssh_session_cmd = line.to_string();
+        if let Some(ssh) = &self.ssh {
+            ssh.send(self.session.start_op(cols, rows));
+        }
+        self.ssh_status.push(format!("session opening {target}"));
     }
 
     fn ssh_connect(&mut self) {
@@ -666,6 +754,8 @@ impl GtermApp {
         let (tx, rx) = channel();
         self.ssh_events = Some(rx);
         self.ssh = Some(SshClient::start(target, credentials, tx));
+        // D3: a closed session reconnects from the dialog pre-filled.
+        self.ssh_dest_input = dest;
         self.ssh_status.clear();
         self.ssh_connect_open = false;
     }
@@ -775,14 +865,28 @@ impl GtermApp {
                         }
                     }
                     egui::Event::MouseWheel { delta, .. } => {
-                        scroll_delta += delta.y;
+                        if self.session.is_active() {
+                            // Wheel deltas reach the remote as arrow keys:
+                            // the standard alternate-screen scroll input.
+                            let count =
+                                (delta.y.abs() / m.height.max(1.0)).ceil().max(1.0) as usize;
+                            let seq: &[u8] = if delta.y > 0.0 { b"\x1b[A" } else { b"\x1b[B" };
+                            for _ in 0..count.min(20) {
+                                bytes.extend_from_slice(seq);
+                            }
+                        } else {
+                            scroll_delta += delta.y;
+                        }
                     }
                     _ => {}
                 }
             }
         });
 
-        if scroll_delta != 0.0 {
+        if scroll_delta != 0.0 && !self.session.is_active() {
+            // While a session is open the wheel is forwarded to the remote
+            // application (alternate screen scroll in vim/less), never the
+            // local scrollback (D5).
             let lines = (scroll_delta.abs() / m.height.max(1.0)).ceil() as usize;
             if scroll_delta > 0.0 {
                 self.scroll = (self.scroll + lines).min(max_scroll);
@@ -799,7 +903,17 @@ impl GtermApp {
         if !bytes.is_empty() {
             self.selection = None;
             self.scroll = 0;
-            self.write_pty(&bytes);
+            // D5: while a remote interactive session is open the keyboard is
+            // raw bytes to the session channel, never the local PTY. Typing
+            // `ssh host` at the local prompt opens one instead.
+            if let Some(op) = self.session.forward_keys(&bytes) {
+                if let Some(ssh) = &self.ssh {
+                    ssh.send(op);
+                }
+            } else {
+                self.maybe_start_session_from_input(&bytes);
+                self.write_pty(&bytes);
+            }
         }
     }
 
