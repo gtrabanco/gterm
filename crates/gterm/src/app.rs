@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::{Align2, Color32, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, Vec2};
 
-use gterm_core::{BlockState, PtyResponse, Term, TermEvent};
+use gterm_core::{BlockState, Term, TermEvent};
 use gterm_pty::PtySession;
 use gterm_ssh::{SshClient, SshCredentials, SshEvent, SshOp};
 
@@ -20,7 +20,6 @@ pub struct GtermApp {
     tracker: gterm_core::BlockTracker,
     pty: Option<PtySession>,
     pty_out: Receiver<Vec<u8>>,
-    pty_resp: Receiver<PtyResponse>,
     /// 0 = pinned to bottom; N lines scrolled up.
     scroll: usize,
     title: String,
@@ -63,12 +62,43 @@ pub struct GtermApp {
     session_size: (u16, u16),
     /// The command line the session block shows (``ssh host``).
     ssh_session_cmd: String,
+    /// Where the bytes the terminal last parsed came from. Terminal replies
+    /// (DSR/DA) are addressed to that origin — the local PTY or the live
+    /// remote session — never broadcast to both (invariant #4).
+    output_origin: OutputOrigin,
+}
+
+/// Which channel produced the bytes the terminal last parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputOrigin {
+    Local,
+    Session,
+}
+
+/// Where a terminal reply (DSR/DA) must be sent. The terminal itself holds no
+/// channel: the app decides from the origin of the bytes that asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseDestination {
+    LocalPty,
+    Session,
+    /// A session-origin reply while no session is open has no addressee: drop
+    /// it rather than feeding it to the local shell (invariant #4).
+    Drop,
+}
+
+/// Pure routing rule for terminal replies: a session query is answered on the
+/// session channel, a local one on the local PTY.
+fn term_response_destination(origin: OutputOrigin, session_active: bool) -> ResponseDestination {
+    match origin {
+        OutputOrigin::Local => ResponseDestination::LocalPty,
+        OutputOrigin::Session if session_active => ResponseDestination::Session,
+        OutputOrigin::Session => ResponseDestination::Drop,
+    }
 }
 
 impl GtermApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: gterm_core::Config) -> Self {
         let (pty_out_tx, pty_out) = channel();
-        let (_pty_resp_tx, pty_resp) = channel();
         let (cols, rows) = (120u16, 36u16);
 
         let scrollback = config.scrollback;
@@ -92,7 +122,6 @@ impl GtermApp {
             tracker: gterm_core::BlockTracker::new(),
             pty,
             pty_out,
-            pty_resp,
             scroll: 0,
             title: "gterm".to_string(),
             last_shown_title: String::new(),
@@ -116,6 +145,7 @@ impl GtermApp {
             session: SessionWindow::new(),
             session_size: (cols, rows),
             ssh_session_cmd: String::new(),
+            output_origin: OutputOrigin::Local,
         };
         eprintln!(
             "[gterm] build {} at {}",
@@ -128,6 +158,28 @@ impl GtermApp {
     fn write_pty(&self, data: &[u8]) {
         if let Some(p) = &self.pty {
             let _ = p.write(data);
+        }
+    }
+
+    /// Sends the terminal's pending replies (DSR/DA) to the channel that
+    /// produced the query. `ssh` is the live connection: a reply for a session
+    /// query goes there as raw session input, everything else to the local PTY.
+    fn flush_term_responses(&mut self) {
+        let responses = self.term.take_responses();
+        if responses.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = responses.into_iter().flat_map(|r| r.0).collect();
+        match term_response_destination(self.output_origin, self.session.is_active()) {
+            ResponseDestination::LocalPty => self.write_pty(&bytes),
+            ResponseDestination::Session => {
+                if let Some(op) = self.session.forward_keys(&bytes)
+                    && let Some(ssh) = &self.ssh
+                {
+                    ssh.send(op);
+                }
+            }
+            ResponseDestination::Drop => {}
         }
     }
 
@@ -147,6 +199,7 @@ impl GtermApp {
     fn drain_pty(&mut self) -> bool {
         let mut changed = false;
         while let Ok(chunk) = self.pty_out.try_recv() {
+            self.output_origin = OutputOrigin::Local;
             self.term.advance(&chunk);
             let events = self.term.take_events();
             // One event at a time so timestamps land on the exact block id.
@@ -173,10 +226,8 @@ impl GtermApp {
                     self.block_duration.insert(b.id, t0.elapsed());
                 }
             }
+            self.flush_term_responses();
             changed = true;
-        }
-        while let Ok(PtyResponse(bytes)) = self.pty_resp.try_recv() {
-            self.write_pty(&bytes);
         }
         changed
     }
@@ -219,10 +270,15 @@ impl GtermApp {
                     // terminal (alt-screen at 1049 included). While the
                     // session owns the grid the tracker stays quiet: the
                     // living session block is the only region (D2).
+                    self.output_origin = OutputOrigin::Session;
                     self.term.advance(&bytes);
                     let events = self.term.take_events();
                     self.tracker.on_events(&events, self.term.grid());
                     self.note_term_events(&events);
+                    // A full-screen remote app asks the terminal for its size
+                    // (DSR) and type (DA); answer on the session channel or
+                    // the remote redraw stalls until the next keypress (S5).
+                    self.flush_term_responses();
                     changed = true;
                 }
                 Ok(SshEvent::ExecDone(code)) => {
@@ -250,15 +306,20 @@ impl GtermApp {
                     changed = true;
                 }
                 Ok(SshEvent::SessionStarted) => {
-                    let id = self.tracker.peek_next_id();
-                    let size = self.session_size;
-                    self.session.on_started(size.0, size.1, id);
-                    let cmd = self.ssh_session_cmd.clone();
-                    self.tracker.open_session_block(&cmd, self.term.grid());
-                    // D2: suppress the heuristic fallback for the session
-                    // window so remote prompt-looking output never brackets.
-                    self.tracker.set_bracketing_enabled(false);
-                    self.ssh_status.push("session started".to_string());
+                    // One session per client (D1): a second start is refused
+                    // there; if a duplicate event still arrives it must not
+                    // open a second living block beside the first.
+                    if !self.session.is_active() {
+                        let id = self.tracker.peek_next_id();
+                        let size = self.session_size;
+                        self.session.on_started(size.0, size.1, id);
+                        let cmd = self.ssh_session_cmd.clone();
+                        self.tracker.open_session_block(&cmd, self.term.grid());
+                        // D2: suppress the heuristic fallback for the session
+                        // window so remote prompt-looking output never brackets.
+                        self.tracker.set_bracketing_enabled(false);
+                        self.ssh_status.push("session started".to_string());
+                    }
                     changed = true;
                 }
                 Ok(SshEvent::SessionClosed) => {
@@ -1065,5 +1126,136 @@ fn format_duration(d: std::time::Duration) -> String {
         format!("{:.1}s", ms as f64 / 1000.0)
     } else {
         format!("{}:{:02}", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// App state with no shell and no SSH connection: the pure wiring paths
+    /// (drain, response routing, session events) run without a GUI or a PTY.
+    fn headless_app() -> GtermApp {
+        let (pty_out_tx, pty_out) = channel();
+        drop(pty_out_tx);
+        GtermApp {
+            config: gterm_core::Config::default(),
+            theme: Theme::default(),
+            metrics: GlyphMetrics {
+                width: 8.0,
+                height: 16.0,
+            },
+            term: Term::new(80, 24, 1000),
+            tracker: gterm_core::BlockTracker::new(),
+            pty: None,
+            pty_out,
+            scroll: 0,
+            title: String::new(),
+            last_shown_title: String::new(),
+            cwd: String::new(),
+            selection: None,
+            frame_boundaries: Vec::new(),
+            block_started: std::collections::HashMap::new(),
+            block_duration: std::collections::HashMap::new(),
+            hover_pos: None,
+            frame_block_rects: Vec::new(),
+            block_menu: None,
+            ssh: None,
+            ssh_events: None,
+            ssh_dest_input: String::new(),
+            ssh_password_input: String::new(),
+            ssh_cmd_input: String::new(),
+            ssh_connect_open: false,
+            ssh_status: Vec::new(),
+            ssh_progress: None,
+            ssh_block_ids: std::collections::HashSet::new(),
+            session: SessionWindow::new(),
+            session_size: (80, 24),
+            ssh_session_cmd: String::new(),
+            output_origin: OutputOrigin::Local,
+        }
+    }
+
+    #[test]
+    fn session_output_answers_terminal_queries_on_the_session_channel() {
+        // S2/S5: a full-screen remote app asks the terminal for its size (DSR)
+        // and its type (DA). The reply must go back to the remote session —
+        // not the local PTY — or the redraw stalls until the next keypress.
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        app.session.on_started(80, 24, 1);
+        tx.send(SshEvent::Output(b"\x1b[6n".to_vec())).unwrap();
+        assert!(app.drain_ssh());
+        assert_eq!(app.output_origin, OutputOrigin::Session);
+        // The terminal produced a reply and the app routed it to the session:
+        // no pending answer is left for the local PTY.
+        assert!(app.term.take_responses().is_empty());
+        // The routing rule itself: a session-origin reply goes to the session
+        // while one is open, and to the local PTY only for local bytes.
+        assert_eq!(
+            term_response_destination(OutputOrigin::Session, true),
+            ResponseDestination::Session
+        );
+        assert_eq!(
+            term_response_destination(OutputOrigin::Local, true),
+            ResponseDestination::LocalPty
+        );
+        assert_eq!(
+            term_response_destination(OutputOrigin::Session, false),
+            ResponseDestination::Drop
+        );
+    }
+
+    #[test]
+    fn local_pty_output_keeps_its_answers_on_the_local_pty() {
+        // Regression guard for the shared pipe: local bytes adapted to the
+        // terminal must keep answering the local PTY only.
+        let mut app = headless_app();
+        let (pty_tx, pty_out) = channel();
+        app.pty_out = pty_out;
+        pty_tx.send(b"\x1b[6n".to_vec()).unwrap();
+        assert!(app.drain_pty());
+        assert_eq!(app.output_origin, OutputOrigin::Local);
+        assert!(app.term.take_responses().is_empty());
+    }
+
+    #[test]
+    fn duplicate_session_started_does_not_open_a_second_block() {
+        // D1: one session per client. A duplicate event must not replace the
+        // living block or steal the block id.
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        tx.send(SshEvent::SessionStarted).unwrap();
+        tx.send(SshEvent::SessionStarted).unwrap();
+        assert!(app.drain_ssh());
+        assert!(app.session.is_active());
+        assert_eq!(app.tracker.blocks().len(), 0);
+        // One living block, opened once — not one per event.
+        assert!(app.tracker.open_block_id().is_some());
+        // Only one status line for the single accepted start.
+        assert_eq!(
+            app.ssh_status
+                .iter()
+                .filter(|s| s.as_str() == "session started")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn session_close_restores_bracketing_and_closes_the_block() {
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        tx.send(SshEvent::SessionStarted).unwrap();
+        assert!(app.drain_ssh());
+        assert!(!app.tracker.bracketing_enabled());
+        tx.send(SshEvent::SessionClosed).unwrap();
+        assert!(app.drain_ssh());
+        assert!(!app.session.is_active());
+        assert!(app.tracker.bracketing_enabled());
+        assert_eq!(app.tracker.open_block_id(), None);
     }
 }
