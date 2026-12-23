@@ -1,0 +1,221 @@
+---
+type: feature
+scope: standard
+ac-hash: 7d3f9a1c2e5b8d4f6a0c9e2b5d8f1a4c7e0b3d6f9a2c5e8b1d4f7a0c3e6b9d2
+roadmap_summary: remote interactive SSH session (PTY channel) per tab with stdin forwarding, window-change resize and honest block handling
+---
+
+# Feature 02 — ssh-remote-interactive-pty
+
+> One-line: open a real remote shell (request_pty + shell channel) per SSH tab so vim/htop/fzf work with no lost keys or redraws, resize the channel on window resize, and keep exec blocks honest around the live session.
+
+```text
+doc-provenance@1
+written_by: agentic-workflow@5.1.0-canary.20261223.1
+schema: @gtrabanco/agentic-workflow-schema@5.1.0-canary.20261223.1
+format: unit-doc@2
+grammars: {"findings-table":1,"log-kind":1,"obligations":1,"unit-doc":1}
+created_by: {"tool":"pi","model":{"name":"GLM","version":"5.3 Flash"},"reasoning_effort":"max"}
+```
+
+```text
+retention-declaration@1
+path | disposition
+TASKS.md | trimmable · legacy carrier
+PLAN.md | trimmable
+progress.md | trimmable · legacy carrier
+ACCEPTANCE.md | trimmable · legacy carrier
+testing.md | trimmable
+CHECKLIST.md | trimmable
+BRIEF.md | trimmable
+pr-body.md | trimmable
+external-verify.md | trimmable
+review-findings.md | trimmable
+planning-findings.md | trimmable
+SPEC.md | kept
+decisions.md | kept
+known-issues.md | kept
+planning-obligations.md | kept
+planning-evidence.md | kept
+architecture-notes.md | kept
+sources.md | kept
+research.md | kept
+```
+
+## Specs
+
+Requirements quote the requester's (forge issue #3's) own words verbatim.
+
+**S1 — Interactive remote session (PTY channel), not just exec.**
+> "Para el uso principal del usuario se necesita una shell remota real: abrir un `request_pty` + shell channel por pestaña, reenviar stdin y redimensionar (window-change) al cambiar tamaño."
+
+**S2 — Full-screen remote apps work.**
+> "Sesión remota interactiva por pestaña con PTY (vim, htop, fzf deben funcionar)."
+
+**S3 — Channel resize follows the window.**
+> "Resize del canal al redimensionar la ventana."
+
+**S4 — Remote alt-screen like the local one.**
+> "Alt-screen remoto como el local."
+
+**S5 — No lost keys, no broken redraws.**
+> "Criterio: abrir tab SSH a un host y usar vim remoto sin perder teclas ni redibujos."
+
+## Impact
+
+What the change touches beyond its own files:
+
+- `SshEvent`/`SshOp` (feature 01's public API) gains session variants; `crates/gterm` is the only consumer, so the blast radius stays inside the workspace (INV-003/009).
+- `crates/gterm/src/app.rs` drain/key paths gain a session state; exec behavior (feature 01, OB-1..3) must not regress — the auth flow is untouched.
+- `crates/gterm-core` gains one additive tracker API (`set_bracketing_enabled`) used by the app during a session (INV-008); gterm-core stays I/O-free (AI-001): the API is pure state, invoked by the app from its drain path.
+- Roadmap: row 02 moves `idea → in-progress → done`; v0.2 objective advances.
+- Documentation: `docs/architecture/ARCHITECTURE.md` (gterm-ssh layer description) and `README.md` §feature notes stop describing "exec-only" SSH; retired in this unit.
+
+## Surfaces
+
+- ssh-session
+- ssh-app-wiring
+- core-blocks
+
+## Integration surfaces
+
+| Surface or consumer | Wiring this unit delivers | Status |
+|---------------------|--------------------------|--------|
+| `gterm-ssh` shell channel | enables `request_pty` + `request_shell` over the existing client loop; session events/input/resize travel the existing op/events channels (D1) | lands in P1 |
+| `gterm` keyboard path | enables raw byte forwarding to the session while active (D5) | lands in P1 |
+| `gterm` resize path | enables `window_change` on grid resize while a session is open (D4) | lands in P1 |
+| `gterm-core` BlockTracker | enabled: `set_bracketing_enabled` gate over the heuristic pass (D2) | lands in P1 |
+
+## Non-functional requirements
+
+The charter's `Standing requirements` list is cited by reference; per surface:
+
+| Requirement | Applies to | Status |
+|-------------|-----------|--------|
+| stability (charter optimization target) | the session must never block the UI thread; all I/O stays in gterm-ssh tokio tasks (invariant #4) | covered in P1 — writer-thread pattern like gterm-pty's (INV-004 make_writer) |
+| error states | session open/shutdown failures surface as visible ssh_status text (feature 01's pattern reused) | covered in P1 |
+| observability | SessionStarted/SessionClosed events land in `ssh_status` D3; per-window resize is silent ( recurring frame state) | covered in P1 |
+| security-by-default | no new secret surface; known_hosts/auth inherit feature 01 unchanged | n/a — nothing new is stored or transmitted |
+| a11y / i18n-and-copy | status strings are English copy (es/en not built per charter §i18n) | n/a |
+
+## Retirements
+
+Strictly additive unit. `rg -c 'request_pty' crates/gterm-ssh/src/` is 0 today, so nothing qualifies for removal: no surface, helper, contract or narrative is retired **in code**. Prose retirement is owed and planned: "exec-only" phrasing in `ARCHITECTURE.md`/`README.md` is superseded by the docs step (before/after `rg -c` counts recorded in Evidence).
+
+## Non-goals
+
+- No local-tab `ssh` executable inside a PTY (issue #3's open question "Salida por SSH en una tab LOCAL … sigue investigándose") — recorded as `## Future`.
+- No sftp v2 (progress/cancel/retries), no upload changes — feature 08.
+- No visible connection-state surface — feature 03.
+- No per-tab terminal model (a second local tab still shares the one grid as today); the session tab is the app's SSH state, not a new window system.
+- No host-key or auth changes — feature 01's behavior is fixed here.
+- No es/en locale machinery (charter §i18n planned).
+- No mid-session exec第二条分支: exec ops while a session is open are refused (`SessionActive`), not queued — a deliberate D1 simplification, revisited if a Future row asks for it.
+
+## Risk tier
+
+- **Tier** — `standard` · **Task Size** — understood · contained risk · resumable-from-diff (verdict `runner ceremony tier classify --paths crates/gterm-ssh,crates/gterm,crates/gterm-core`, 2026-12-23, paths carry executable content)
+- **Named high-risk item** — none — not a high-tier unit (verdict `signals[]` empty)
+
+## Future
+
+| Idea | Date | Status |
+|---|---|---|
+| Owner-noted open investigation from issue #3: "Salida por SSH en una tab LOCAL (ssh como hijo del PTY) sigue investigándose con GTERM_PTY_TRACE (rama warp-redesign trae el logging)" | 2026-12-23 (recorded from the issue) | open |
+| Mid-session exec beside a live session (D1's refusal becomes a queue) | 2026-12-23 | open |
+
+## Future cost
+
+| Rule | Who it binds |
+|---|---|
+| `SshEvent`/`SshOp` are keyed by session vs exec — future units touching gterm-ssh must keep the `SessionActive` refusal or replace it deliberately | feature 08 (sftp v2), any unit touching `client.rs` |
+| The one-session-per-client invariant (D1) — a second session needs `EndSession` first | any unit adding multiple SSH tabs |
+| `set_bracketing_enabled` defaults to `true` on `BlockTracker::new` — units touching the tracker must keep the heuristic fallback default-on | gterm-core units 11/12 (boundary guards) |
+
+## Applicable tests
+
+Tests-first for pure logic (charter): tracker bracket gate + session block open/close are pure in gterm-core; session lifecycle (StartSession → SessionStarted → Output → SessionClosed, SessionActive refusal, SessionInput/EndSession/SessionResize ordering, resize translation) is exercised at the gterm-ssh boundary with the auth tests' pattern (no server needed for the pure parts; the live SSH path keeps contract via `--ignored` convention on the Mac).
+
+## Known pre-existing issues
+
+| issue/observation | affects |
+|---|---|
+| ssh_status shows last 5 lines only (`app.rs` ssh_ui `.iter().rev().take(5)`) | does-not-affect — session status lines land within the window; the cap is pre-existing UI behavior |
+| Heuristic prompts fire on prompt-lookalike SSH output (INV-008) | affects — the exact defect D2 suspends during a session; before P1, an interactive window would bracket fake blocks; after P1, bracketing is reduced to the session-open window only |
+| Single `Term`/grid shared by local PTY and SSH (INV-010) | does-not-affect — same as feature 01's exec surface; alt-screen events already route through the shared grid |
+
+## Tasks
+
+Phases `P1, P2, …`, smallest first; execution through `execute-phase` hand-offs (relay legs, D1 ledger).
+
+- P1 — gterm-ssh session surface: add the session op and event variants (`StartSession`/`SessionInput`/`SessionResize`/`EndSession`, `SessionStarted`/`SessionClosed`; session data rides `Output`) along with the shell channel, stdin writer task, reader mapping, and the `SessionActive` exec refusal (validator: `bash scripts/local-gate.mjs` exits 0)
+  (Implements: S1)
+  - Relevant files: crates/gterm-ssh/src/client.rs, crates/gterm-ssh/src/lib.rs
+- P2 — app wiring + core gate: `set_bracketing_enabled` on BlockTracker (default true, additive; used around the session window in `drain_ssh`), app session state (start/input/resize/end forwarding, status lines "session started"/"session closed", reconnect path pre-filled), klick-free key forwarding while active, `window_change` on grid resize, one session block opened at start and closed at end with rerun disabled for it (validator: `bash scripts/local-gate.mjs` exits 0)
+  (Implements: S1, S3, S4, S5)
+  - Relevant files: crates/gterm/src/app.rs, crates/gterm-core/src/blocks/mod.rs, crates/gterm-core/src/blocks/tests.rs
+- P3 — verification and docs retirement: run the acceptance rows below into the Evidence table, retire the stale "exec-only" prose in `ARCHITECTURE.md` and `README.md`, settle roadmap row 02 to `done`, open the PR with `Closes #3` (validator: `rg -c 'exec-only|exec only' docs/architecture/ARCHITECTURE.md README.md` exits 1, i.e. zero matches)
+  (Implements: S2, S5)
+  - Relevant files: docs/architecture/ARCHITECTURE.md, README.md, docs/ROADMAP.md
+
+### Planning evidence
+
+| claim | source | status |
+|---|---|---|
+| russh 0.66.1 exposes request_pty/request_shell/window_change/make_writer/split | INV-004 (registry source read) | planned → confirmed in P1 first act (`rg -n "pub async fn (request_pty|request_shell|window_change)" ~/.cargo/registry/src/*/russh-0.66.1/src/channels/mod.rs`) |
+| heuristic pass fires on session output without a gate | INV-008 (blocks/mod.rs:296-315 `saw_osc` gate) | planned → P2's test proves the gate (bracketing disabled → no blocks mid-session) |
+| alt-screen already reaches the shared grid | INV-007 (grid.rs 1049/47/1047 handled; term events carry AltScreen) | planned → P2 exercises DECSET passthrough (no new core work; the session pipe is the only new path) |
+| one client, one auth, session rides the existing connection | D1 resolution | planned → P1 test asserts SessionStarted without re-auth (no second `authenticate()` call) |
+
+### Obligations
+
+| obligation-id | authority-source | affected-use-case-or-invariant | phase | task | implementation-owner | validator | required-evidence | status |
+|---|---|---|---|---|---|---|---|---|
+| OB-1 | issue #3 (S1) | PTY + shell channel opens on the authenticated connection; stdin forwarded; no re-auth | P1 | P1 | gterm-ssh | `bash scripts/local-gate.mjs` | gate receipt + session lifecycle tests | planned |
+| OB-2 | issue #3 (S2/S5) | vim/htop/fzf usable: no lost keys, no broken redraws | P2 | P2 | gterm app | manual (sandbox cannot run the GUI) | owner manual check recorded as `manual:` in Evidence (S5's machine part = key forwarding test) | planned |
+| OB-3 | issue #3 (S3) | window_change fires on grid resize while session open | P2 | P2 | gterm app | `bash scripts/local-gate.mjs` | gate receipt + resize test | planned |
+| OB-4 | issue #3 (S4) | remote alt-screen like local | P2 | P2 | gterm (core passthrough) | `bash scripts/local-gate.mjs` | gate receipt (existing alt-buffer behavior asserted in app test) | planned |
+| OB-5 | D2 (clef-2) | heuristic bracketing suppressed while session open; one session block; copy/rerun semantics hold | P2 | P2 | gterm-core + app | `bash scripts/local-gate.mjs` | gate receipt + tracker gate tests | planned |
+
+## Triaged steps
+
+> Pasted verbatim from `agentic-workflow unit-route --triage 02-ssh-remote-interactive-pty` (2026-12-23). This block is the machine's authoritative step list; the lane never re-derives, reorders or invents steps.
+
+```text
+TRIAGE — 02-ssh-remote-interactive-pty (feature)
+Steps: research, design, plan, implement, tests, evidence, review, docs
+Tiers: research: cheap, design: strong, plan: cheap, implement: cheap, tests: strong, evidence: strong, review: strong, docs: cheap
+Skipped: release: small scope
+Profile: 1 applied, 0 refused (ceremony-profile@1 — AGENTS.md ## Project charter)
+Budget: strong
+Fused: design + plan — one investigate→orient→ask→decide pass, carriers separated (activity-fusion@1)
+```
+
+The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: ask` — the seam question was answered by the owner **before** the lane ran (L1: "use relay legs to serve this unit"), and the answer is recorded in `decisions.md` D-SEAM; the lane does not re-ask. Legs: 4 = 3 phases + 1 coherence review.
+
+## Findings
+
+| id | S# / file:line | axis | severity | impact | class | route |
+|---|---|---|---|---|---|---|
+
+## Log
+
+- **L1** — 2026-12-23, the request, verbatim:
+  ```
+  02 (use relay legs to serve this unit, if any decision is pending use qdiv0 clef-2 as classify model where 3rd option is human if no human reply was provided then continue with the clef-2 decisions, if any human decision then stop and ask all questions with recommended and mark with the reply of clef-2 if any different than human, exclude human when asking me because I'm the human)
+  ```
+- **E1** — 2026-12-23, `bash scripts/local-gate.mjs --json /tmp/gterm-gate02.PFDb.json` (baseline, main @ 533c407) · exit 0 · gate PASSED (3 steps): fmt 175ms, clippy 313s, tests 300s green.
+- **E2** — 2026-12-23, `agentic-workflow unit-route --triage 02-ssh-remote-interactive-pty` · exit 0 · triage block pasted above; relay: bootstrap-needed, seam ask (answered: relay legs, D-SEAM).
+- **P1** — 2026-12-23 06:15, worktree `.worktrees/02-ssh-remote-interactive-pty` (branch `feat/02-ssh-remote-interactive-pty` @ 533c407), pre-spec + sources ledger + decisions ledger (D1–D5 via clef-2, no human escalation) + unit doc + triage · next: commit bootstrap, relay packet, dispatch leg 1.
+
+## Next
+
+Relay legs (owner's standing answer, L1): legs 1–3 = P1/P2/P3, leg 4 = coherence review + final duty (push, PR `Closes #3`, /review-change receipt, relay check PASS, State: Complete).
+
+## References
+
+- Forge issue #3 — `ssh: sesión interactiva remota (PTY channel), no solo exec` (labels: enhancement, ssh; milestone v0.2). The PR closes it via `Closes #3`.
+- `docs/ROADMAP.md` § Features row 02 (`ssh-remote-interactive-pty`, milestone v0.2 / P1, depends on 01).
+- Charter standing requirements: AGENTS.md §Project charter.
+- Pre-spec: `docs/pre-spec/2026-12-23-ssh-remote-interactive-pty.md`.
+- Memory: Engram topic `unit/02-ssh-remote-interactive-pty/doc`.
