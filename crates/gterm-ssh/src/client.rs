@@ -25,14 +25,22 @@ pub struct SshCredentials {
     /// `None` when the user left the password field empty: the auth flow then
     /// reports "no password configured" instead of trying an empty password.
     pub password: Option<String>,
+    /// Overrides the known-hosts file (default `~/.ssh/known_hosts`). The app
+    /// leaves it unset; tests pass a throwaway file so a suite run never
+    /// writes to the user's real known-hosts.
+    pub known_hosts: Option<PathBuf>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SshEvent {
     Connected,
     /// An exec started; the app prints a synthetic prompt line for the block.
     ExecStarted(String),
     Output(Vec<u8>),
     ExecDone(i32),
+    /// A remote interactive session (PTY + shell channel) opened successfully.
+    SessionStarted,
+    /// The remote side closed the session, or the open request failed.
+    SessionClosed,
     UploadProgress {
         total: u64,
         sent: u64,
@@ -45,6 +53,29 @@ pub enum SshEvent {
 #[derive(Debug, Clone)]
 pub enum SshOp {
     Exec(String),
+    /// Open a remote interactive session: a PTY (`cols`×`rows`) plus a shell
+    /// channel on the already-authenticated connection — no second auth, one
+    /// session per client. Further `StartSession` ops while one is open are
+    /// refused.
+    StartSession {
+        cols: u32,
+        rows: u32,
+    },
+    /// Forward raw stdin bytes to the live session. Dropped when no session
+    /// is open (the app only forwards while `SessionStarted` is in force).
+    SessionInput(Vec<u8>),
+    /// Tell the remote PTY the window changed (`window_change`). Dropped when
+    /// no session is open.
+    SessionResize {
+        cols: u32,
+        rows: u32,
+    },
+    /// Close the interactive session channel; the connection stays up so exec
+    /// and upload keep working afterwards.
+    EndSession,
+    /// Internal-only: the session watcher reports the channel died (remote
+    /// closed it or the connection dropped). The app never sends this.
+    SessionDied,
     /// Upload a local file to a remote directory (path or "." for cwd).
     Upload {
         local_path: String,
@@ -137,18 +168,22 @@ impl SshClient {
         let (op_tx, op_rx) = tokio_mpsc::unbounded_channel();
         let thread = std::thread::Builder::new()
             .name("gterm-ssh".to_string())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                rt.block_on(async move {
-                    if let Err(e) = run(target, credentials, op_rx, events.clone()).await {
-                        let _ = events.send(SshEvent::Error(e));
-                        let _ = events.send(SshEvent::Closed);
-                    }
-                });
+            .spawn({
+                let op_tx = op_tx.clone();
+                move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                        .expect("tokio runtime");
+                    rt.block_on(async move {
+                        if let Err(e) = run(target, credentials, op_tx, op_rx, events.clone()).await
+                        {
+                            let _ = events.send(SshEvent::Error(e));
+                            let _ = events.send(SshEvent::Closed);
+                        }
+                    });
+                }
             })
             .expect("spawn ssh thread");
         Self {
@@ -174,11 +209,15 @@ impl Drop for SshClient {
 async fn run(
     target: ResolvedTarget,
     credentials: SshCredentials,
+    op_tx: tokio_mpsc::UnboundedSender<SshOp>,
     mut op_rx: tokio_mpsc::UnboundedReceiver<SshOp>,
     events: Sender<SshEvent>,
 ) -> Result<(), String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    let known_hosts = Path::new(&home).join(".ssh").join("known_hosts");
+    let known_hosts = credentials
+        .known_hosts
+        .clone()
+        .unwrap_or_else(|| Path::new(&home).join(".ssh").join("known_hosts"));
 
     let config = Arc::new(client::Config::default());
     let handler = ClientHandler {
@@ -195,23 +234,81 @@ async fn run(
     authenticate(&mut session, &target, &home, &credentials).await?;
 
     let _ = events.send(SshEvent::Connected);
+    let mut sess = SessionState::default();
 
     while let Some(op) = op_rx.recv().await {
         match op {
             SshOp::Exec(cmd) => {
+                if sess.open {
+                    let _ = events.send(SshEvent::Error(
+                        "a remote session is active; end it before running commands".to_string(),
+                    ));
+                    continue;
+                }
                 if let Err(e) = exec(&mut session, &events, &cmd).await {
                     let _ = events.send(SshEvent::Error(e));
+                }
+            }
+            SshOp::StartSession { cols, rows } => {
+                if sess.open {
+                    // One session per client (D1): a second request is refused
+                    // with a visible message instead of silently replacing a
+                    // live shell.
+                    let _ = events.send(SshEvent::Error(
+                        "a remote session is already active on this connection".to_string(),
+                    ));
+                    continue;
+                }
+                if let Err(e) =
+                    start_session(&mut session, &events, &op_tx, cols, rows, &mut sess).await
+                {
+                    // A failed open leaves no half-open state behind.
+                    sess = SessionState::default();
+                    let _ = events.send(SshEvent::Error(e));
+                }
+            }
+            SshOp::SessionInput(bytes) => {
+                if let Some(tx) = &sess.input_tx {
+                    let _ = tx.send(bytes);
+                }
+            }
+            SshOp::SessionResize { cols, rows } => {
+                if let Some(tell) = &sess.tell_tx {
+                    let _ = tell.send(SessionTell::Resize(cols, rows));
+                }
+            }
+            SshOp::EndSession => {
+                if sess.open {
+                    end_session(&mut sess, &events).await;
                 }
             }
             SshOp::Upload {
                 local_path,
                 remote_dir,
             } => {
+                if sess.open {
+                    let _ = events.send(SshEvent::Error(
+                        "a remote session is active; end it before uploading".to_string(),
+                    ));
+                    continue;
+                }
                 if let Err(e) = upload(&mut session, &events, &local_path, &remote_dir).await {
                     let _ = events.send(SshEvent::Error(e));
                 }
             }
+            SshOp::SessionDied => {
+                // Remote-initiated close (reader saw the channel end): clear
+                // the state and say so (D3 — status line, tab keeps
+                // scrollback, reconnect from the ssh dialog).
+                if sess.open {
+                    sess = SessionState::default();
+                    let _ = events.send(SshEvent::SessionClosed);
+                }
+            }
             SshOp::Close => {
+                if sess.open {
+                    end_session(&mut sess, &events).await;
+                }
                 let _ = session
                     .disconnect(Disconnect::ByApplication, "bye", "en")
                     .await;
@@ -423,6 +520,175 @@ async fn keyboard_interactive_phase(
             }
         }
     }
+}
+
+/// Live interactive-session handles owned by the op loop. `input_tx` feeds the
+/// dedicated stdin writer task (INV-004 pattern: sends never block — russh's
+/// async writer awaits the remote flow-control window); `tell_tx` carries
+/// resize tells and the app's End to that same task.
+#[derive(Default)]
+struct SessionState {
+    open: bool,
+    input_tx: Option<tokio_mpsc::UnboundedSender<Vec<u8>>>,
+    tell_tx: Option<tokio_mpsc::UnboundedSender<SessionTell>>,
+}
+
+/// Messages the op loop sends to the live session's writer task.
+enum SessionTell {
+    /// The remote PTY window changed; forward as `window_change`.
+    Resize(u32, u32),
+    /// The app ended the session: stop writing, close the channel.
+    End,
+}
+
+/// Term value requested for the remote PTY: the same family gterm asks the
+/// local OS for, so terminfo-based remote programs behave like local ones.
+const SESSION_TERM: &str = "xterm-256color";
+
+/// Opens the interactive session on `session` (D1): one PTY request sized
+/// `cols`×`rows`, one shell request, each confirmed by the server, then spawns
+/// the stdin writer and the output reader and reports `SessionStarted` — all
+/// on the already-authenticated connection, with no re-auth. Any refused or
+/// dropped request tears the channel down before returning, so no half-open
+/// shell lingers remotely (INV-014).
+async fn start_session(
+    session: &mut client::Handle<ClientHandler>,
+    events: &Sender<SshEvent>,
+    op_tx: &tokio_mpsc::UnboundedSender<SshOp>,
+    cols: u32,
+    rows: u32,
+    sess: &mut SessionState,
+) -> Result<(), String> {
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("session channel: {e}"))?;
+
+    channel
+        .request_pty(true, SESSION_TERM, cols, rows, 0, 0, &[])
+        .await
+        .map_err(|e| format!("pty request: {e}"))?;
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| format!("shell request: {e}"))?;
+
+    // Both requests asked the server for a reply: consume exactly the two
+    // confirmations in order, so a failure names the right request and a
+    // confirmation is never mistaken for session data.
+    for what in ["pty", "shell"] {
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Success) => {}
+            Some(russh::ChannelMsg::Failure) => {
+                let _ = channel.close().await;
+                return Err(format!("remote refused the {what} request"));
+            }
+            _ => {
+                let _ = channel.close().await;
+                return Err(format!(
+                    "connection closed awaiting the {what} confirmation"
+                ));
+            }
+        }
+    }
+
+    let (tell_tx, tell_rx) = tokio_mpsc::unbounded_channel::<SessionTell>();
+    let (input_tx, input_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+    let (death_tx, death_rx) = tokio_mpsc::unbounded_channel::<()>();
+
+    // Dedicated stdin writer (invariant #4's pattern, borrowed from
+    // gterm-pty's make_writer): raw bytes only, in its own task so entering
+    // input can never block the op loop. The write half lives in this task:
+    // resize tells go out as `window_change` on the same channel, ordered
+    // behind pending stdin writes. On End (or a dead channel) the task stops,
+    // closes the channel and exits; the reader then reports the death.
+    let (mut read_half, write_half) = channel.split();
+    let mut writer = write_half.make_writer();
+    let mut tell_rx = tell_rx;
+    let mut input_rx = input_rx;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                maybe = input_rx.recv() => match maybe {
+                    Some(bytes) => {
+                        if writer.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                maybe = tell_rx.recv() => match maybe {
+                    Some(SessionTell::Resize(c, r)) => {
+                        let _ = write_half.window_change(c, r, 0, 0).await;
+                    }
+                    Some(SessionTell::End) | None => break,
+                },
+            }
+        }
+        let _ = write_half.close().await;
+    });
+
+    // Reader: forward output to the UI until the channel has no more
+    // messages (the remote closed the session or the connection dropped),
+    // then signal the watcher.
+    let read_events = events.clone();
+    tokio::spawn(async move {
+        loop {
+            match read_half.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    let _ = read_events.send(SshEvent::Output(data.to_vec()));
+                }
+                Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                    let _ = read_events.send(SshEvent::Output(data.to_vec()));
+                }
+                Some(russh::ChannelMsg::ExitStatus { .. }) => {}
+                Some(russh::ChannelMsg::Eof) => {}
+                Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let _ = death_tx.send(());
+    });
+
+    // Watcher: the single teardown owner for a remote-initiated close. Drop
+    // the app-side queues (the writer task exits) and tell the op loop, which
+    // clears the state and reports SessionClosed. On an app-requested End the
+    // op loop already cleared state, so the late death is a no-op there.
+    let died_op_tx = op_tx.clone();
+    let mut death_rx = death_rx;
+    let watcher_input_tx = input_tx.clone();
+    let watcher_tell_tx = tell_tx.clone();
+    tokio::spawn(async move {
+        if death_rx.recv().await.is_some() {
+            // Drop this watcher's handles: when the op loop's own handles are
+            // gone too (open session), the writer task exits and stdin closes.
+            drop(watcher_input_tx);
+            drop(watcher_tell_tx);
+            let _ = died_op_tx.send(SshOp::SessionDied);
+        }
+    });
+
+    sess.open = true;
+    sess.input_tx = Some(input_tx);
+    sess.tell_tx = Some(tell_tx);
+    let _ = events.send(SshEvent::SessionStarted);
+    Ok(())
+}
+
+/// Ends the live session on the app's behalf (EndSession op): tell the writer
+/// task to stop and close the channel, clear the op loop's state immediately,
+/// and report SessionClosed synchronously with the op (D3 — status line now,
+/// scrollback kept, reconnect from the ssh dialog). The channel close echoes
+/// back as a no-op `SessionDied`, so a quick reconnect is never blocked on
+/// the round trip.
+async fn end_session(sess: &mut SessionState, events: &Sender<SshEvent>) {
+    if let Some(tell) = sess.tell_tx.take() {
+        let _ = tell.send(SessionTell::End);
+    }
+    sess.open = false;
+    sess.input_tx = None;
+    let _ = events.send(SshEvent::SessionClosed);
 }
 
 async fn exec(

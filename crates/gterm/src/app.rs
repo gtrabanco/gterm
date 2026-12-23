@@ -220,6 +220,16 @@ impl GtermApp {
                     self.ssh_status.push("connected".to_string());
                     changed = true;
                 }
+                // Session wiring lands in P2; the events are status-visible
+                // already so no session event can arrive silently.
+                Ok(SshEvent::SessionStarted) => {
+                    self.ssh_status.push("session started".to_string());
+                    changed = true;
+                }
+                Ok(SshEvent::SessionClosed) => {
+                    self.ssh_status.push("session closed".to_string());
+                    changed = true;
+                }
                 Ok(SshEvent::Error(e)) => {
                     self.ssh_status.push(e);
                     changed = true;
@@ -651,6 +661,7 @@ impl GtermApp {
             } else {
                 Some(password)
             },
+            known_hosts: None,
         };
         let (tx, rx) = channel();
         self.ssh_events = Some(rx);

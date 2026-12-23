@@ -2009,6 +2009,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "gterm-core",
+ "rand",
  "russh",
  "russh-sftp",
  "thiserror 2.0.21",
