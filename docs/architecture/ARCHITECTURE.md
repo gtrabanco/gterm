@@ -17,7 +17,7 @@ is `gterm` → `{gterm-pty, gterm-ssh}` → `gterm-core`, never sideways.
 |---|---|---|---|
 | `gterm-core` | Pure logic: grid model (ring scrollback with stable absolute line numbers), vte ANSI performer, OSC 133 block tracker with prompt-heuristics fallback, TOML config, SSH target parsing | nothing outside the crate | std::process, network, GPU, tokio, egui — **any I/O or UI** |
 | `gterm-pty` | portable-pty wrapper + zsh shell integration (OSC 133) injected via a ZDOTDIR shim; owns the PTY reader thread | gterm-core | the UI crate, russh |
-| `gterm-ssh` | russh-based SSH: connection, exec channel streaming, sftp upload as a background tokio task; progress over channels | gterm-core | the UI crate, portable-pty |
+| `gterm-ssh` | russh-based SSH: connection, one interactive session channel per client (PTY + shell: `request_pty`/`request_shell`, stdin forwarding, `window_change` resize, remote-close watch), exec channel streaming, sftp upload as a background tokio task; progress over channels | gterm-core | the UI crate, portable-pty |
 | `gterm` | The app (eframe/egui 0.38): rendering, input, block chrome UI, clipboard, window management | gterm-core, gterm-pty, gterm-ssh | any crate depending on gterm (nothing) |
 
 ## Dependency rules (invariants)
@@ -49,7 +49,7 @@ is `gterm` → `{gterm-pty, gterm-ssh}` → `gterm-core`, never sideways.
             ┌──────▼─────────┐        ┌────────▼─────────┐
             │   gterm-pty    │        │   gterm-ssh      │
             │ portable-pty   │        │ russh (tokio)    │
-            │ reader thread  │        │ exec + sftp task │
+            │ reader thread  │        │ session/exec/sftp│
             └──────┬─────────┘        └────────┬─────────┘
                    │ gterm-core                │ gterm-core
             ┌──────▼───────────────────────────▼────────────┐

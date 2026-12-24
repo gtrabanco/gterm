@@ -9,7 +9,10 @@ no cloud, no telemetry.
 Working: local zsh pane with OSC 133 shell integration, block grouping with
 per-block copy menu (output / command / both / rerun), git branch + dirty
 badge on blocks, mouse line selection + copy, scrollback, live PTY resize,
-SSH exec into block output, sftp drag & drop upload with progress.
+SSH exec into block output, remote interactive SSH sessions (PTY + shell
+channel per tab: `ssh host` at the local prompt opens one; keys, resize and
+alt-screen ride the same grid, one living session block until it closes),
+sftp drag & drop upload with progress.
 
 Known gaps (tracked for phase 2): no tabs/splits, no configurable
 keybindings yet, paste is plaintext only, block menu copy uses the egui
@@ -43,9 +46,11 @@ crates/
   gterm-pty/    portable-pty session + ZDOTDIR shim that injects the zsh
                 shell integration without touching user dotfiles. Reader
                 thread streams chunks; writes are mutex-guarded.
-  gterm-ssh/    russh client on a private tokio runtime thread: exec
-                streaming, sftp upload, ssh_config resolution, agent auth,
-                known_hosts learn-on-first-use with MITM rejection.
+  gterm-ssh/    russh client on a private tokio runtime thread: interactive
+                session channel (request_pty + request_shell, stdin
+                forwarding, window_change resize), exec streaming, sftp
+                upload, ssh_config resolution, agent auth, known_hosts
+                learn-on-first-use with MITM rejection.
   gterm/        eframe/egui app: grid renderer (styled runs per line),
                 block chrome (rounded outline + command chip + exit dot +
                 git badge), copy/rerun popup menu, selection, key/mouse
@@ -80,16 +85,20 @@ never by re-reading the screen`.
    only in fallback mode). OSC events always override heuristics.
 
 4. **russh, not spawning /usr/bin/ssh.** In-process connection means the
-   exec output and the sftp upload are ours to schedule: uploads run as a
-   background tokio task with progress events, never blocking the UI
-   thread (invariant #4). Auth order: ssh-agent identities, then
-   unencrypted identity files from ssh_config. Host keys use the user's
-   `~/.ssh/known_hosts` (learn on first use; reject on key change).
+   session, the exec output and the sftp upload are ours to schedule: the
+   session's stdin writer, resize and output reader and the sftp upload
+   each run as background tokio tasks with progress events, never
+   blocking the UI thread (invariant #4). Auth order: ssh-agent identities,
+   then unencrypted identity files from ssh_config. Host keys use the
+   user's `~/.ssh/known_hosts` (learn on first use; reject on key change).
 
-5. **SSH exec output renders into the same terminal grid.** gterm prints a
+5. **SSH output renders into the same terminal grid.** gterm prints a
    synthetic `ssh $ cmd` prompt line and feeds synthetic OSC 133 events
    around the exec stream, so remote commands show up as regular blocks
-   with the same copy/rerun UX.
+   with the same copy/rerun UX. An interactive session (PTY + shell
+   channel) is one living block instead: `ssh host` at the prompt opens
+   it, heuristic bracketing is suspended while it runs and the block
+   closes when the session ends (rerun disabled for it).
 
 6. **Config is TOML with total defaults.** Missing file = working defaults
    (`SF Mono`, dark, 10k scrollback). Values are clamped, not rejected.

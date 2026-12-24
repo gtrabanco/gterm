@@ -11,3 +11,8 @@ russh-sftp = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 dirs = { workspace = true }
+
+[dev-dependencies]
+# Test-only: the loopback server mints throwaway Ed25519 host keys (rand is
+# already in the lockfile via russh's own dev-tree).
+rand = "0.10"
