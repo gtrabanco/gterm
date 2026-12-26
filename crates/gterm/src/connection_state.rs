@@ -4,7 +4,7 @@
 //! and nothing else: no I/O, no locks, no error-string parsing (feature 03,
 //! D2). The app renders the derived state; this module never touches UI
 //! types (invariant AI-002: the UI never does I/O — the machine is a pure
-//! pure derivation the bar reads each frame).
+//! derivation the bar reads each frame).
 
 use gterm_ssh::SshEvent;
 
