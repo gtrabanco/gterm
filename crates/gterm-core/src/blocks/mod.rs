@@ -52,21 +52,58 @@ pub struct Block {
 }
 
 impl Block {
-    /// Output portion only (everything after the command line).
-    pub fn output_text(&self) -> String {
+    /// The one copy decision (issue #6): 'Copy output' comes from the
+    /// block snapshot when it was retained (invariant #2), else from the
+    /// current grid's still-living portion of the block's line range,
+    /// skipping the evicted prefix. The `cmd_lines.max(1)` stored command
+    /// lines (typed command, wrapped included) never copy. Empty only when
+    /// every line of the block is gone — never a panic on partial eviction.
+    pub fn copy_output(&self, grid: &Grid) -> String {
         match &self.text {
-            Some(t) => {
-                let mut lines = t.lines();
-                let first = lines.next().unwrap_or("");
-                if first.trim_end() == self.command.trim_end() {
-                    lines.collect::<Vec<_>>().join("\n")
-                } else {
-                    // Command line got wrapped or differs; drop first line anyway.
-                    lines.collect::<Vec<_>>().join("\n")
+            Some(t) => Self::split_region(t, self.cmd_lines),
+            None => {
+                let mut lines: Vec<String> = Vec::new();
+                let cmd = self.cmd_lines.max(1) as u64;
+                let mut abs = self.start_abs + cmd;
+                while abs <= self.end_abs {
+                    // Evicted lines (ring dropped them) are skipped, not
+                    // fatal — the still-living portion is what copies.
+                    if let Some(l) = grid.line(abs) {
+                        lines.push(l.text().trim_end().to_string());
+                    }
+                    abs += 1;
                 }
+                lines.join("\n")
             }
+        }
+    }
+
+    /// 'Copy output' when the block carries a stored snapshot: the text
+    /// past the first `cmd_lines.max(1)` storage lines. Pure snapshot read.
+    pub fn output_from_snapshot(&self) -> String {
+        match &self.text {
+            Some(t) => Self::split_region(t, self.cmd_lines),
+            // No retained region: nothing to serve from the snapshot; the
+            // grid-side decision lives in `copy_output`.
             None => String::new(),
         }
+    }
+
+    /// Shared region split: drop the first `cmd_lines.max(1)` storage lines
+    /// (the typed command, wrapped included) and return the rest.
+    fn split_region(text: &str, cmd_lines: u32) -> String {
+        let cmd = cmd_lines.max(1) as usize;
+        let consumed = text
+            .split_inclusive('\n')
+            .take(cmd)
+            .map(|l| l.len())
+            .sum::<usize>();
+        let rest = if consumed < text.len() {
+            &text[consumed..]
+        } else {
+            ""
+        };
+        rest.strip_suffix('\n').unwrap_or(rest).to_string()
     }
 }
 
@@ -302,7 +339,16 @@ impl BlockTracker {
         let start_abs = self
             .last_prompt_abs
             .unwrap_or_else(|| grid.cursor_abs().saturating_sub(1));
-        let cmd_end_hint = grid.cursor_abs();
+        // Same calibration as CommandStart (INV-004): the hint is the LAST
+        // row the typed command occupies, not the blank row below it —
+        // otherwise cmd_lines overcounts by one and copy would eat the
+        // session's first output line.
+        let cursor_abs = grid.cursor_abs();
+        let cmd_end_hint = if cursor_abs == start_abs {
+            cursor_abs
+        } else {
+            cursor_abs.saturating_sub(1)
+        };
         self.open = Some(OpenBlock {
             id,
             start_abs,

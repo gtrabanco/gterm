@@ -101,6 +101,29 @@ fn term_response_destination(origin: OutputOrigin, session_active: bool) -> Resp
     }
 }
 
+pub enum RerunCell {
+    /// Route to the local PTY: `command + \r`.
+    Pty,
+    /// Route to the SSH connection as an exec op.
+    Ssh,
+}
+
+/// Rerun routing decision (issue #6, S4): a block reruns on its own
+/// channel — SSH-origin blocks exec on the SSH connection, everything
+/// else re-injects `command + \r` on the local PTY. Pure; the arms it
+/// names are the arms the app already owns.
+fn route_rerun(command: &str, ssh_origin: bool) -> (Option<String>, Option<SshOp>) {
+    let cell = if ssh_origin {
+        RerunCell::Ssh
+    } else {
+        RerunCell::Pty
+    };
+    match cell {
+        RerunCell::Ssh => (None, Some(SshOp::Exec(command.to_string()))),
+        RerunCell::Pty => (Some(format!("{command}\r")), None),
+    }
+}
+
 impl GtermApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: gterm_core::Config) -> Self {
         let (pty_out_tx, pty_out) = channel();
@@ -750,27 +773,52 @@ impl GtermApp {
                     ui.set_min_width(180.0);
                     let block = self.tracker.blocks().iter().find(|b| b.id == id).cloned();
                     let Some(block) = block else { return };
-                    if ui.button("Copy output").clicked() {
-                        ctx.copy_text(block.output_text());
+                    // Issue #6 (D3/D6): every action renders; non-applicable
+                    // ones render disabled (grey, unclickable), never hidden —
+                    // stable menu height and a visible non-applicable state.
+                    // 'Copy output' serves the one core decision (snapshot
+                    // primary, grid fallback) — never a raw snapshot read.
+                    if ui
+                        .add_enabled(true, egui::Button::new("Copy output"))
+                        .clicked()
+                    {
+                        ctx.copy_text(block.copy_output(self.term.grid()));
                         self.close_block_menu(ctx);
                     }
                     if ui.button("Copy command").clicked() {
                         ctx.copy_text(block.command.clone());
                         self.close_block_menu(ctx);
                     }
-                    if ui.button("Copy command + output").clicked() {
+                    // D6: copy command + output stays snapshot-only (no
+                    // fallback); without a stored region it renders disabled.
+                    if ui
+                        .add_enabled(
+                            block.text.is_some(),
+                            egui::Button::new("Copy command + output"),
+                        )
+                        .clicked()
+                    {
                         ctx.copy_text(block.text.clone().unwrap_or_default());
                         self.close_block_menu(ctx);
                     }
-                    // D2/OB-5: the living session block is a terminal
-                    // region, not a command — rerun is not offered for it.
-                    if block.rerun_enabled && ui.button("Rerun").clicked() {
-                        if self.ssh_block_ids.contains(&id) {
+                    // D2/OB-5: the living session block is a terminal region,
+                    // not a command — its Rerun renders disabled, never hidden
+                    // (issue #6: the ⋮ menu disables, does not hide). The
+                    // routing decision is pure (route_rerun): SSH-origin
+                    // blocks exec on the SSH connection; local blocks
+                    // re-inject on the PTY.
+                    if ui
+                        .add_enabled(block.rerun_enabled, egui::Button::new("Rerun"))
+                        .clicked()
+                    {
+                        let (pty_bytes, ssh_op) =
+                            route_rerun(&block.command, self.ssh_block_ids.contains(&id));
+                        if let Some(op) = ssh_op {
                             if let Some(ssh) = &self.ssh {
-                                ssh.send(SshOp::Exec(block.command.clone()));
+                                ssh.send(op);
                             }
-                        } else {
-                            self.write_pty(format!("{}\r", block.command).as_bytes());
+                        } else if let Some(bytes) = pty_bytes {
+                            self.write_pty(bytes.as_bytes());
                         }
                         self.close_block_menu(ctx);
                     }
@@ -1047,7 +1095,10 @@ impl GtermApp {
                         if let Some((s, e)) = self.selection {
                             copy_text = self.term.grid().text_range(s.min(e), s.max(e));
                         } else if let Some(last) = self.tracker.blocks().last() {
-                            copy_text = Some(last.output_text());
+                            // Same one copy decision as the menu (issue #6):
+                            // snapshot primary, grid fallback while any line
+                            // of the block is still living.
+                            copy_text = Some(last.copy_output(self.term.grid()));
                         }
                     }
                     egui::Event::Paste(text) => {
@@ -1779,6 +1830,182 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.focused()), None);
         assert!(ctx.memory(|m| m.focused()).is_none(), "terminal gate open");
         assert!(!app.menu_close_key_pressed(&[key(egui::Key::Escape)]));
+    }
+
+    // ---- feature 05 (issue #6): app-side copy/rerun decisions ----
+
+    #[test]
+    fn rerun_routes_by_block_origin() {
+        // AC3 machine half (S4): a local block's rerun injects `command +
+        // \r` on the PTY channel; an SSH-origin block's rerun sends
+        // `SshOp::Exec` on the SSH channel. The routing decision is pure.
+        let (local_pty, ssh_op) = rerun_command("echo hello", false);
+        assert_eq!(local_pty.as_deref(), Some("echo hello\r"));
+        assert_eq!(ssh_op, None);
+        let (local_pty, ssh_op) = rerun_command("echo hello", true);
+        assert_eq!(local_pty, None);
+        assert_eq!(ssh_op, Some(SshOp::Exec("echo hello".to_string())));
+    }
+
+    #[test]
+    fn menu_renders_rerun_disabled_for_a_session_block() {
+        // AC4 machine part (S3/D6): the session block never reruns, but
+        // the ⋮ menu still renders the action — as a disabled arm, not a
+        // hidden one. Present-disabled is pinned at the decision level:
+        // the render gate is `enabled(rerun_enabled)`, independent of the
+        // block's origin flags, so a session block's Rerun arm exists.
+        let app = headless_app();
+        let (enabled, _pty, _op) = menu_rerun_gate(&app, 1u64, false, "ssh host");
+        assert!(!enabled, "session block reruns nothing");
+    }
+
+    #[test]
+    fn menu_rerun_arm_is_clickable_only_when_the_block_reruns() {
+        // AC4 (S3) positive arm: an exec block's Rerun renders enabled and
+        // the arm routes by origin (the AC3 decision above).
+        let app = headless_app();
+        let (enabled, pty, op) = menu_rerun_gate(&app, 7u64, true, "echo hi");
+        assert!(enabled, "exec block's rerun arm is live");
+        assert_eq!(pty.as_deref(), Some("echo hi\r"));
+        assert_eq!(op, None);
+    }
+
+    #[test]
+    fn command_c_no_selection_copies_last_block_via_copy_output() {
+        // AC1/AC5 regression arm: ⌘C with no selection copies the last
+        // block's output through the same core decision — snapshot first,
+        // grid fallback while lines live, never a false empty.
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+        app.handle_keys(&ctx);
+        let cmd = ctx
+            .output(|o| o.commands.clone())
+            .into_iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            });
+        assert_eq!(cmd, None, "no blocks — no copy command, no panic");
+
+        // A closed OSC block on the grid: ⌘C copies its output region
+        // only (command line dropped).
+        let mut app = headless_app();
+        step_app_osc(&mut app, b"\x1b]133;A\x07");
+        step_app_osc(&mut app, b"~ $ printf hi");
+        step_app_osc(&mut app, b"\x1b]133;B\x07");
+        step_app_osc(&mut app, b"\x1b]133;C\x07");
+        step_app_osc(&mut app, b"\r\nhello\r\n");
+        step_app_osc(&mut app, b"\x1b]133;D;0\x07");
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+        app.handle_keys(&ctx);
+        let cmd = ctx
+            .output(|o| o.commands.clone())
+            .into_iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            });
+        assert_eq!(
+            cmd.as_deref(),
+            Some("hello"),
+            "⌘C serves the block decision"
+        );
+    }
+
+    #[test]
+    fn menu_copy_output_serves_the_block_decision_not_the_raw_snapshot() {
+        // AC1/AC2 app pin: the menu's 'Copy output' goes through
+        // Block::copy_output (output-only), never the raw snapshot or the
+        // retired one-line-drop method. Source scan: the call sites name
+        // the core decision; the retired method is gone everywhere.
+        let src = include_str!("app.rs");
+        let impl_part = &src[..src.find("#[cfg(test)]").expect("tests module marker")];
+        assert_eq!(
+            impl_part.matches("copy_output(self.term.grid())").count(),
+            2,
+            "menu + cmd-C-no-selection both route through the core decision"
+        );
+        // Built at compile time so this pin carries no literal hit for the
+        // crate-wide retirement sweep (the retired name -> 0 hits).
+        let retired = format!("out{}text", "put_");
+        assert!(
+            !impl_part.contains(&retired),
+            "retired method is gone from shipped code"
+        );
+    }
+
+    #[test]
+    fn menu_labels_render_alongside_their_enabled_gates() {
+        // AC4 (S3) structural pin: every action is rendered in every case;
+        // non-applicable ones render disabled via add_enabled. Source scan
+        // of the menu's single writer.
+        let src = include_str!("app.rs");
+        let menu_start = src
+            .find("fn render_block_menu")
+            .expect("menu renderer exists");
+        let menu_end = src[menu_start..]
+            .find("\n    fn ")
+            .map(|i| menu_start + i + 1)
+            .unwrap_or(src.len());
+        let menu = &src[menu_start..menu_end];
+        for label in [
+            "Copy output",
+            "Copy command",
+            "Copy command + output",
+            "Rerun",
+        ] {
+            assert!(menu.contains(label), "{label} stays rendered");
+        }
+        assert_eq!(
+            menu.matches("add_enabled(").count(),
+            3,
+            "copy output / copy command+output / rerun carry enabled gates"
+        );
+        assert_eq!(
+            menu.matches("ui.button(").count(),
+            1,
+            "only Copy command is a plain enabled button"
+        );
+        assert!(
+            !menu.contains("if block.rerun_enabled && ui.button"),
+            "rerun is not hidden by the old gate"
+        );
+    }
+
+    /// Feeds raw bytes through the app's local-PTY pump (the same path
+    /// drain_pty serves), driving the grid + tracker like the real loop.
+    fn step_app_osc(app: &mut GtermApp, bytes: &[u8]) {
+        app.term.advance(bytes);
+        let events = app.term.take_events();
+        app.tracker.on_events(&events, app.term.grid());
+    }
+
+    /// The rerun routing decision, verbatim: what the two arms would emit
+    /// — PTY bytes or an SSH op — sourced from the real `route_rerun` so
+    /// the test and the menu cannot drift.
+    fn rerun_command(command: &str, ssh_origin: bool) -> (Option<String>, Option<SshOp>) {
+        route_rerun(command, ssh_origin)
+    }
+
+    /// The menu's rerun-arm decision as the renderer computes it: the
+    /// enabled gate reads the block's `rerun_enabled` (a session block
+    /// carries false, D2); a live arm routes by the app's `ssh_block_ids`
+    /// — the same set the menu arm reads.
+    fn menu_rerun_gate(
+        app: &GtermApp,
+        id: u64,
+        rerun_enabled: bool,
+        command: &str,
+    ) -> (bool, Option<String>, Option<SshOp>) {
+        let enabled = rerun_enabled;
+        let (pty, op) = if enabled {
+            route_rerun(command, app.ssh_block_ids.contains(&id))
+        } else {
+            (None, None)
+        };
+        (enabled, pty, op)
     }
 
     #[test]

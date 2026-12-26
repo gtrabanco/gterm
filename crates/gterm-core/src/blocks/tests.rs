@@ -39,6 +39,204 @@ fn run_osc_cycle(commands: &[(&str, &str, i32)], extra_prompt: &str) -> (BlockTr
     (tracker, term)
 }
 
+// ---- feature 05 (issue #6): Block::copy_output — one copy decision ----
+// Snapshot primary; grid fallback over the stored range skipping the
+// evicted prefix; empty only when every line is gone. S1's criterion: no
+// block whose 'Copy output' returns empty while any of its output is
+// visible.
+
+#[test]
+fn copy_output_snapshot_is_primary_with_command_region_dropped() {
+    // Snapshot present: copy serves the stored text minus the `cmd_lines`
+    // command lines — output only — never touching the grid.
+    let (tracker, _term) = run_osc_cycle(&[("ls -la", "file1\nfile2", 0)], "");
+    let b = &tracker.blocks()[0];
+    assert!(b.text.is_some());
+    assert_eq!(b.output_from_snapshot(), "file1\nfile2");
+}
+
+#[test]
+fn copy_output_falls_back_to_still_living_grid_lines() {
+    // Snapshot None (range evicted before close) but output lines still
+    // in the ring: copy rebuilds the surviving portion, command lines
+    // dropped, evicted prefix skipped, empty only when fully gone.
+    let mut term = Term::new(10, 3, 2);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"$ ");
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"old");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    // 40 output lines through a 2-line scrollback: the close-time
+    // text_range covers rows whose start is already gone -> text None.
+    for i in 0..40 {
+        step(&mut term, &mut tracker, format!("out{i}\r\n").as_bytes());
+    }
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let b = tracker.blocks()[0].clone();
+    assert_eq!(b.text, None, "precondition: close-time snapshot lost");
+    // The surviving tail reconstructs: every still-living output line of
+    // the block's range copies, in order, without interior loss — while
+    // the evicted prefix never reappears. The exact first surviving row
+    // is the ring's state at close; the tail always ends at out39.
+    let copied = b.copy_output(term.grid());
+    let nums: Vec<u32> = copied
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_prefix("out").unwrap().parse().unwrap())
+        .collect();
+    assert!(!nums.is_empty(), "visible output copies non-empty");
+    assert_eq!(*nums.last().unwrap(), 39, "tail is verbatim to the end");
+    assert_eq!(nums[0], 39 - (nums.len() as u32 - 1), "no interior loss");
+}
+
+#[test]
+fn copy_output_empty_only_when_every_line_is_gone() {
+    // The declared end state: after later blocks push the first block's
+    // whole range out of the ring, copy is empty — never a panic.
+    let mut term = Term::new(10, 3, 2);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"$ ");
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    for i in 0..40 {
+        step(&mut term, &mut tracker, format!("out{i}\r\n").as_bytes());
+    }
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let b = tracker.blocks()[0].clone();
+    // Ten later blocks push the first block's rows out of the 2-line ring.
+    for i in 0..10 {
+        step(
+            &mut term,
+            &mut tracker,
+            format!("\x1b]133;A\x07$ l{i}\x1b]133;C\x07\r\nx{i}\r\n\x1b]133;D;0\x07").as_bytes(),
+        );
+    }
+    assert_eq!(
+        b.copy_output(term.grid()),
+        "",
+        "every line evicted -> empty"
+    );
+}
+
+#[test]
+fn copy_output_multiline_typed_command_copies_output_only() {
+    // S2 multilínea edge through the real wrap path: a long command on a
+    // 20-col terminal wraps into 3 storage lines and close records
+    // cmd_lines = 3 (INV-004); the copy drops all three and serves the
+    // output lines only.
+    let mut term = Term::new(20, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"$ ");
+    step(
+        &mut term,
+        &mut tracker,
+        b"for i in 1 2 3; do echo i=$i; done\r\n",
+    );
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    step(&mut term, &mut tracker, b"i=1\r\ni=2\r\ni=3\r\n");
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let b = tracker.blocks()[0].clone();
+    assert_eq!(b.command, "for i in 1 2 3; do echo i=$i; done");
+    assert!(
+        b.text.as_deref().unwrap().contains("echo i=$i;"),
+        "wrapped command lines are storage lines in the snapshot"
+    );
+    assert_eq!(b.cmd_lines, 2, "INV-004: grid wrap = storage lines");
+    assert_eq!(b.copy_output(term.grid()), "i=1\ni=2\ni=3", "output only");
+}
+
+#[test]
+fn copy_output_serves_snapshot_trim_on_huge_output() {
+    // S2 recorte edge: the snapshot's close-time trim (text_range tail over
+    // a tiny ring) is the declared trim — copy serves it verbatim.
+    let mut term = Term::new(30, 3, 2);
+    let mut tracker = BlockTracker::new();
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07");
+    step(&mut term, &mut tracker, b"$ seq 50\r\n");
+    step(&mut term, &mut tracker, b"\x1b]133;B\x07");
+    step(&mut term, &mut tracker, b"\x1b]133;C\x07");
+    for i in 0..50 {
+        step(&mut term, &mut tracker, format!("{i}\r\n").as_bytes());
+    }
+    step(&mut term, &mut tracker, b"\x1b]133;D;0\x07");
+    let b = tracker.blocks()[0].clone();
+    let copied = b.copy_output(term.grid());
+    // The close-time trim is the declared trim: the surviving numbered
+    // lines copy verbatim, consecutively, ending at the block's last.
+    let nums: Vec<u32> = copied
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert!(nums.len() >= 3, "huge output keeps a real tail: {copied:?}");
+    assert_eq!(*nums.last().unwrap(), 49, "tail verbatim to the end");
+    assert_eq!(nums[0], 49 - (nums.len() as u32 - 1), "no interior loss");
+}
+
+#[test]
+fn copy_output_no_output_block_stays_empty_without_panicking() {
+    // S2 bloque sin salida: no output between C and D; the close trims the
+    // blank tail so the snapshot is prompt+command only; copy is empty.
+    let (tracker, _term) = run_osc_cycle(&[("true", "", 0)], "");
+    let b = &tracker.blocks()[0];
+    assert_eq!(b.exit_code, Some(0));
+    assert_eq!(b.output_from_snapshot(), "");
+}
+
+#[test]
+fn copy_output_carries_utf8_and_emoji_verbatim() {
+    // S2 UTF-8/emoji: snapshot cells carry chars; copy returns them intact.
+    let (tracker, _term) = run_osc_cycle(&[("echo hola", " español ✓ 🌮", 0)], "");
+    let b = &tracker.blocks()[0];
+    assert_eq!(b.output_from_snapshot(), " español ✓ 🌮");
+}
+
+#[test]
+fn copy_output_session_block_keeps_its_output() {
+    // D2 session block through one decision: after close, copy serves the
+    // region after the typed command line; the infra prompt line is part
+    // of the command region, the session output is not eaten. Calibration
+    // identity with CommandStart (INV-004): open_session_block's
+    // cmd_end_hint lands on the last typed row, not the blank row below.
+    let mut term = Term::new(80, 24, 1000);
+    let mut tracker = BlockTracker::new();
+    tracker.set_bracketing_enabled(false);
+    step(&mut term, &mut tracker, b"\x1b]133;A\x07~ $ ssh host\r\n");
+    let id = tracker.open_session_block("ssh host", term.grid());
+    step(&mut term, &mut tracker, b"remote output line\r\n");
+    tracker.close_session_block(term.grid());
+    let b = tracker
+        .blocks()
+        .iter()
+        .find(|b| b.id == id)
+        .unwrap()
+        .clone();
+    assert_eq!(b.output_from_snapshot(), "remote output line");
+}
+
+#[test]
+fn heuristic_blocks_route_through_copy_output() {
+    // The fallback source serves the same decision: copy is output-only.
+    let (tracker, _term) = {
+        let mut term = Term::new(80, 24, 1000);
+        let mut tracker = BlockTracker::new();
+        step(&mut term, &mut tracker, b"~ $ ");
+        step(&mut term, &mut tracker, b"ls -la");
+        step(&mut term, &mut tracker, b"\r\n");
+        step(&mut term, &mut tracker, b"total 0");
+        step(&mut term, &mut tracker, b"\r\n");
+        step(&mut term, &mut tracker, b"~ $ ");
+        (tracker, term)
+    };
+    let blocks = tracker.blocks();
+    assert_eq!(blocks[0].source, BlockSource::Heuristic);
+    assert_eq!(blocks[0].output_from_snapshot(), "total 0");
+}
+
 #[test]
 fn osc_blocks_capture_command_exit_and_text() {
     let (tracker, term) = run_osc_cycle(&[("ls -la", "file1\nfile2", 0)], "");
@@ -53,7 +251,7 @@ fn osc_blocks_capture_command_exit_and_text() {
     assert!(text.starts_with("~ $ ls -la"));
     assert!(text.contains("file1"));
     assert!(text.contains("file2"));
-    assert_eq!(b.output_text(), "file1\nfile2");
+    assert_eq!(b.output_from_snapshot(), "file1\nfile2");
     // The block ends before the line the next prompt will print on.
     assert_eq!(b.end_abs, 2);
     assert_eq!(term.grid().cursor_abs(), b.end_abs + 1);
