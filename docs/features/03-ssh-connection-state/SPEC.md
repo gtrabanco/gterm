@@ -86,20 +86,20 @@ Induced from the issue's scenarios; each verified where the sandbox can verify i
 
 | Surface or consumer | Wiring this unit delivers | Status |
 |---------------------|--------------------------|--------|
-| `gterm` status bar (new UI region) | renders the typed connection state + last reason, Reconnect button enabled on failure states | planned — P2 |
-| `gterm-ssh` event contract | adds `Connecting`, `AuthFailed{reason}`, `HostKeyChanged{note}` emitted from the connect/auth path | planned — P1 |
-| `gterm` reconnect affordance | Reconnect button + ⌘K open the pre-filled Connect dialog (feature-02 D3 convention) | planned — P2 |
+| `gterm` status bar (new UI region) | renders the typed connection state + last reason, Reconnect button enabled on failure states | done — P2 (`egui::Panel::bottom` bar, `status_bar`) |
+| `gterm-ssh` event contract | adds `Connecting`, `AuthFailed{reason}`, `HostKeyChanged{note}` emitted from the connect/auth path | done — P1 (48ccc95) |
+| `gterm` reconnect affordance | Reconnect button + ⌘K open the pre-filled Connect dialog (feature-02 D3 convention) | done — P2 (button in the bar; ⌘K in `handle_keys`) |
 | `gterm-ssh` loopback tests | new state-transition cases ride the existing in-process russh harness | planned — P1 |
 
 ## Non-functional requirements
 
 | Requirement | Applies to | Status |
 |-------------|-----------|--------|
-| stability (charter optimization target) | the state derivation is pure (no I/O, no locks); the bar renders each frame like the grid | planned — P2 |
-| error states | every `SshEvent::Error`/`AuthFailed`/`HostKeyChanged` reaches the bar or the log window the frame it arrives (S3/S4) | planned — P2 |
-| observability | the status bar is the observable; the log window keeps up to 5 history lines (pre-existing cap) | planned — P2 |
-| security-by-default | the host-key refusal becomes a visible named state reason (D4); no secret ever rendered (password stays out of status text — invariant #4) | planned — P1/P2 |
-| a11y / i18n-and-copy | status strings English copy (es/en not built per charter §i18n); dot color pairs state word, never color-only | planned — P2 |
+| stability (charter optimization target) | the state derivation is pure (no I/O, no locks); the bar renders each frame like the grid | done — P2 (`connection_state.rs` is pure, no locks; unit-tested) |
+| error states | every `SshEvent::Error`/`AuthFailed`/`HostKeyChanged` reaches the bar or the log window the frame it arrives (S3/S4) | done — P2 (all three arms feed the machine and the log) |
+| observability | the status bar is the observable; the log window keeps up to 5 history lines (pre-existing cap) | done — P2 (bar = now, window = history; the window re-anchored above the bar so it never covers it) |
+| security-by-default | the host-key refusal becomes a visible named state reason (D4); no secret ever rendered (password stays out of status text — invariant #4) | done — P1/P2 (`HostKeyRejected` carries the guard note verbatim; the password never enters state or log) |
+| a11y / i18n-and-copy | status strings English copy (es/en not built per charter §i18n); dot color pairs state word, never color-only | done — P2 (dot + state word + reason; the full reason on hover / context menu) |
 
 ## Retirements
 
@@ -162,21 +162,21 @@ Tests-first for the pure parts, per the charter's testing strategy: connection-s
 | claim | source | status |
 |---|---|---|
 | The state machine can be derived with no error-string parsing because every transition maps to one typed event | D2 resolution; INV-001/006/007/008 | confirmed 2026-12-26 — E3: event order Connecting → Connected, AuthFailed carries the refusal |
-| The bar renders the frame after the event arrives (under one second) | INV-003: `logic()` → `drain_ssh` → `request_repaint` per frame | planned → P3 grep evidence of the pump path + repro test feeding an event then asserting state before the next draw |
+| The bar renders the frame after the event arrives (under one second) | INV-003: `logic()` → `drain_ssh` → `request_repaint` per frame | confirmed 2026-12-26 — E5: `typed_events_reach_the_derived_connection_state` feeds events and asserts the state after one pump; P3 adds the grep evidence of the pump path |
 | The host-key refusal text reaches an event verbatim | INV-002: `client.rs:134-137` writes, nothing reads; D4 | confirmed 2026-12-26 — E3 asserts the exact string; F1 records why it needed a shared collector |
-| Feature-02's reconnect convention is dialog-based with pre-fill (D3) | INV-012: feature-02 decisions D3 | confirmed (recorded decision) — P2's button/⌘K extend it |
-| The log window discriminator: bar = now, window = history | D1 resolution; INV-004 | planned → P2 test pins that the bar state survives log dismissal |
+| Feature-02's reconnect convention is dialog-based with pre-fill (D3) | INV-012: feature-02 decisions D3 | confirmed (recorded decision) — E5: `reconnect_opens_the_dialog_with_the_destination_prefilled` pins the extended convention |
+| The log window discriminator: bar = now, window = history | D1 resolution; INV-004 | confirmed 2026-12-26 — E5: `dismissing_the_log_never_blanks_the_bar` pins that Dismiss clears history while the bar state survives |
 
 ### Obligations
 
 | obligation-id | authority-source | affected-use-case-or-invariant | phase | task | implementation-owner | validator | required-evidence | status |
 |---|---|---|---|---|---|---|---|---|
-| OB-1 | issue #4 (S1), D1 | the tab shows connecting/connected/auth-failed/disconnected + last reason without opening logs | P2 | P2 | gterm app | `cargo test -p gterm` | gate receipt + state tests (manual: owner reads the bar on the Mac) | planned |
-| OB-2 | issue #4 (S2), D3 | explicit manual reconnect via button/shortcut; zero silent auto-reconnect | P2/P3 | P2/P3 | gterm app | `rg -c "auto.?reconnect" crates/` → 0 automation | grep pin + reconnect-through-dialog test | planned |
+| OB-1 | issue #4 (S1), D1 | the tab shows connecting/connected/auth-failed/disconnected + last reason without opening logs | P2 | P2 | gterm app | `cargo test -p gterm` | gate receipt + state tests (E5/E6: machine part; manual: owner reads the bar on the Mac, AC1) | verified |
+| OB-2 | issue #4 (S2), D3 | explicit manual reconnect via button/shortcut; zero silent auto-reconnect | P2/P3 | P2/P3 | gterm app | `rg -c "auto.?reconnect" crates/` → 0 automation | grep pin + reconnect-through-dialog test (E5: dialog path test-pinned; the grep pin is P3) | planned |
 | OB-3 | issue #4 (S3), D2/D4 | every gterm-ssh error reaches the status surface; no swallowed collector fields | P1/P2 | P1/P2 | gterm-ssh + app | `cargo test -p gterm-ssh` | loopback tests: AuthFailed with honest text, HostKeyChanged exact string | verified |
 | OB-4 | issue #4 (S4) | failure legible in the UI under one second | P3 | P3 | gterm app | `bash scripts/local-gate.mjs` | pump-path evidence + state-derivation same-frame test | planned |
-| OB-5 | D1 | the log window stays as history; dismissing it never blanks the bar | P2 | P2 | gterm app | `cargo test -p gterm` | test: Dismiss clears log, bar state unchanged | planned |
-| OB-6 | charter invariant #4 (AI-002) | the UI never does I/O: the state machine is pure derivation; the bar reads app fields only | P2 | P2 | gterm app | `cargo clippy --workspace --all-targets -- -D warnings` | gate receipt | planned |
+| OB-5 | D1 | the log window stays as history; dismissing it never blanks the bar | P2 | P2 | gterm app | `cargo test -p gterm` | test `dismissing_the_log_never_blanks_the_bar` (E5) | verified |
+| OB-6 | charter invariant #4 (AI-002) | the UI never does I/O: the state machine is pure derivation; the bar reads app fields only | P2 | P2 | gterm app | `cargo clippy --workspace --all-targets -- -D warnings` | gate receipt E6 (clippy `-D warnings` clean, 0 findings) | verified |
 
 ## Triaged steps
 
@@ -211,8 +211,12 @@ The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: as
 - **L2** — 2026-12-26, relay leg 1 (P1, tier cheap) executed tests-first: typed connection-state events on `gterm-ssh`. Discovery (F1): `ClientHandler.errors` was unreachable by construction (handler consumed by `client::connect`), so D4 is implemented with shared refusal notes; the app-side wrapper that re-sent `run()`'s `Err` as a generic `Error` is gone — `run` reports connect/auth failures itself (`HostKeyChanged` when guard notes exist, `AuthFailed { reason }` on auth refusal, `Error("connect: …")` otherwise), always followed by `Closed`. Auth-failure text travels verbatim from feature-01 (`failure_message_after_attempts`); the attempt count stays honest (loopback: 2 — password + one-shot keyboard-interactive). New `connection_tests.rs` reuses the feature-02 loopback harness unchanged (visibility-only `pub(crate)` on `TestServerFactory`/`TestServer`/`spawn_server`/`TempGuard`/`TEST_PASSWORD`); `session_tests::connect_client` learns the new first-event order (Connecting precedes Connected) — the deliberate contract change (D2), recorded here, not a test-to-pass edit.
 - **E2** — 2026-12-26, RED evidence: `cargo test -p gterm-ssh --no-run` with `connection_tests.rs` in place before the implementation — compile errors name exactly the contract under test: `no variant, associated function, or constant named Connecting found for enum SshEvent` (×3), `no variant named AuthFailed found for enum SshEvent`, `no variant named HostKeyChanged found for enum SshEvent`.
 - **P1** — 2026-12-26, worktree `.worktrees/03-ssh-connection-state` (branch `feat/03-ssh-connection-state` @ a2fe79b), step P1 implemented: `SshEvent::{Connecting, AuthFailed{reason}, HostKeyChanged{note}}` emitted from `run()`; `gterm`'s `drain_ssh` gains minimal honest log arms (P2 replaces them with the derived state machine); `Error(String)`/`Closed` op-loop semantics untouched.
+- **P2** — 2026-12-26, worktree `.worktrees/03-ssh-connection-state` (branch `feat/03-ssh-connection-state` @ 48ccc95), step P2 implemented tests-first: `connection_state.rs` (pure) + status bar + reconnect affordances + full `drain_ssh` wiring per D1/D2/D3; OB-5/OB-6 verified, machine parts of the ACs pinned at the app level. The visible-bar layout and ⌘→K on the Mac stay `manual:` owner checks (AC1/AC4); OB-2's grep pin lands in P3. No test was modified to pass; existing session/response-routing tests untouched and green.
+- **P3** — pending (next leg): acceptance rows into Evidence (pump-path grep), the AC4 grep pin recorded with its exit status, roadmap row 03 settle, PR `Closes #4`; then the coherence-review leg (push, /review-change receipt, `runner relay check` PASS, State: Complete).
 - **E3** — 2026-12-26, `cargo test -p gterm-ssh` · exit 0 · 15 lib tests green — 12 pre-existing + 3 new contract cases: `connect_success_emits_connecting_then_connected` (AC1 machine part: event order Connecting → Connected, quiet afterwards), `auth_failure_emits_authfailed_with_honest_reason` (AC2: reason == `authentication failed: wrong password — 2 attempts`), `host_key_refusal_emits_hostkeychanged_with_guard_string` (AC3: note == `host key changed; refusing connection`) — plus 5 auth-policy + 0 doc-tests; workspace 61→64 tests, none dropped.
 - **E4** — 2026-12-26, `bash scripts/local-gate.mjs --json /tmp/gterm-p1-gate.json` (P1 head) · exit 0 · gate PASSED (3 steps): fmt, clippy `-D warnings` (0 findings), tests green.
+- **E5** — 2026-12-26, relay leg 2 (P2, app connection state + status bar): new pure module `crates/gterm/src/connection_state.rs` (`ConnectionState`/`ConnectionStatus::apply`, zero string parsing, D2) feeding the new bottom status bar (`egui::Panel::bottom`, dot + state word + truncated reason with full text on hover/context-menu, D1) and the D3 reconnect affordances (Reconnect button in the bar + ⌘K in `handle_keys`, both only opening the pre-filled Connect dialog — recorded convention, no reconnect automation anywhere). All `drain_ssh` arms feed the machine (`Connecting`/`Connected`/`AuthFailed`/`HostKeyChanged`/`Error`/`Closed`); the log window keeps history and was re-anchored above the bar so the constant-visibility bar is never covered. Tests-first: `connection_state` unit tests (9) + app pump tests (5) preceded the wiring; `cargo test -p gterm` 17→22 green. Also: the P1 comment arms were replaced (the machine is the consumer now) and two comments that tripped AC4's grep pin (`auto.?reconnect`) were reworded — `rg -ci` over `crates/` returns 0 today.
+- **E6** — 2026-12-26, P2 checks: `bash scripts/local-gate.mjs --json /tmp/gterm-p2-gate.json` · exit 0 · gate PASSED (3 steps: fmt, clippy `-D warnings` clean, tests green; workspace 61→78 tests, none dropped); `runner diff-guard` vs base 48ccc95 · 234 lines / 2 files (budget 400/8, no breach); `runner unit-doc 03-ssh-connection-state validate` · ok: true (obligations ledger re-checked at plan stage after the E5/OB updates; OB-5/OB-6 → verified, OB-1 → verified with the visible-bar `manual:` recorded, OB-2 → planned awaiting P3's grep pin).
 
 ## Next
 

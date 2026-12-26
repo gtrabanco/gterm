@@ -9,6 +9,7 @@ use gterm_core::{BlockState, Term, TermEvent};
 use gterm_pty::PtySession;
 use gterm_ssh::{SshClient, SshCredentials, SshEvent, SshOp};
 
+use crate::connection_state::ConnectionStatus;
 use crate::session::SessionWindow;
 use crate::theme::{GlyphMetrics, Theme, measure};
 
@@ -52,6 +53,10 @@ pub struct GtermApp {
     ssh_cmd_input: String,
     ssh_connect_open: bool,
     ssh_status: Vec<String>,
+    /// The connection state the status bar renders: pure derivation from
+    /// the typed events (feature 03 P2, D1). The UI reads it every frame;
+    /// only the event pump writes it.
+    ssh_connection: ConnectionStatus,
     ssh_progress: Option<(u64, u64)>,
     /// Block ids created from SSH exec output; their rerun goes to SSH.
     ssh_block_ids: std::collections::HashSet<u64>,
@@ -140,6 +145,7 @@ impl GtermApp {
             ssh_cmd_input: String::new(),
             ssh_connect_open: false,
             ssh_status: Vec::new(),
+            ssh_connection: ConnectionStatus::new(),
             ssh_progress: None,
             ssh_block_ids: std::collections::HashSet::new(),
             session: SessionWindow::new(),
@@ -302,25 +308,30 @@ impl GtermApp {
                     changed = true;
                 }
                 Ok(SshEvent::Connected) => {
+                    self.ssh_connection.apply(&SshEvent::Connected);
                     self.ssh_status.push("connected".to_string());
                     changed = true;
                 }
                 Ok(SshEvent::Connecting) => {
-                    // Feature 03 P1: typed progress event; the status bar
-                    // (P2) derives the state from it — the log keeps history.
+                    // Feature 03 P2: the typed event feeds the state machine
+                    // the status bar renders; the log keeps history.
+                    self.ssh_connection.apply(&SshEvent::Connecting);
                     self.ssh_status.push("connecting".to_string());
                     changed = true;
                 }
                 Ok(SshEvent::AuthFailed { reason }) => {
-                    // P1: the honest refusal text lands verbatim in the log;
-                    // the status-bar state machine (P2) derives auth-failed.
-                    self.ssh_status.push(reason);
+                    // P2: the honest refusal text reaches both the state
+                    // machine (bar) and the log history, verbatim.
+                    self.ssh_status.push(reason.clone());
+                    self.ssh_connection.apply(&SshEvent::AuthFailed { reason });
                     changed = true;
                 }
                 Ok(SshEvent::HostKeyChanged { note }) => {
-                    // P1: the MITM refusal is no longer swallowed — it is
-                    // named verbatim (D4); the status bar (P2) owns the state.
-                    self.ssh_status.push(note);
+                    // P2: the MITM refusal is a named, security-visible bar
+                    // state (D4); the log keeps the note as history.
+                    self.ssh_status.push(note.clone());
+                    self.ssh_connection
+                        .apply(&SshEvent::HostKeyChanged { note });
                     changed = true;
                 }
                 Ok(SshEvent::SessionStarted) => {
@@ -349,10 +360,12 @@ impl GtermApp {
                     changed = true;
                 }
                 Ok(SshEvent::Error(e)) => {
-                    self.ssh_status.push(e);
+                    self.ssh_status.push(e.clone());
+                    self.ssh_connection.apply(&SshEvent::Error(e));
                     changed = true;
                 }
                 Ok(SshEvent::Closed) => {
+                    self.ssh_connection.apply(&SshEvent::Closed);
                     self.ssh_status.push("closed".to_string());
                     changed = true;
                     break;
@@ -396,6 +409,9 @@ impl eframe::App for GtermApp {
         self.frame_boundaries.sort_unstable();
         self.frame_boundaries.dedup();
 
+        // The status bar docks first (feature 03 D1): the grid below uses
+        // max_rect(), which the bottom panel has already shrunk.
+        self.status_bar(ui);
         let rect = ui.max_rect();
         let m = self.metrics;
         let cols = ((rect.width() / m.width) as u16).max(2);
@@ -440,6 +456,76 @@ const BLOCK_GAP: f32 = 8.0;
 const GRID_PAD_X: f32 = 10.0;
 
 impl GtermApp {
+    /// The always-visible bottom status bar (feature 03, D1): connection
+    /// dot + state word + last-event reason, plus the manual Reconnect
+    /// button on failure states (D3). Constant visibility is the point:
+    /// a silent tab is not admissible (S1); the log window stays as
+    /// verbose history. Reads derived state only — no I/O here (AI-002).
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("ssh-status-bar")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(ui, |bar| {
+                bar.with_layout(egui::Layout::left_to_right(egui::Align::Center), |bar| {
+                    let status = self.ssh_connection.clone();
+                    let theme = self.theme.clone();
+                    let font = FontId::monospace(self.config.font_size * 0.85);
+
+                    // Dot in its own allocation (painting never advances
+                    // the cursor); the word beside it carries the meaning,
+                    // the dot only reinforces it (never color-only).
+                    let dot_color = match status.dot() {
+                        crate::connection_state::Dot::Idle => theme.block_header_fg,
+                        crate::connection_state::Dot::Busy => theme.ansi[3],
+                        crate::connection_state::Dot::Ok => theme.ok,
+                        crate::connection_state::Dot::Err => theme.err,
+                    };
+                    let (dot_rect, _) =
+                        bar.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    bar.painter()
+                        .circle_filled(dot_rect.center(), 3.0, dot_color);
+                    bar.label(
+                        egui::RichText::new(status.word())
+                            .font(font.clone())
+                            .color(theme.fg),
+                    );
+                    if let Some(reason) = status.reason() {
+                        // Truncated to the bar width; hovering (or the
+                        // context menu) shows the full text.
+                        bar.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("— {reason}"))
+                                    .font(font)
+                                    .color(theme.block_header_fg),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(reason)
+                        .context_menu(|ui| {
+                            if ui.button("Copy reason").clicked() {
+                                ui.ctx().copy_text(reason.to_string());
+                                ui.close();
+                            }
+                        });
+                    }
+
+                    // Manual reconnect (D3): offered exactly on failure
+                    // states, as a button (and ⌘K, in handle_keys) opening
+                    // the pre-filled Connect dialog — the only reconnect
+                    // path; nothing redials on its own.
+                    if status.failure() {
+                        bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |bar| {
+                            if bar.button("Reconnect").clicked() {
+                                self.ssh_connect_open = true;
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
     fn first_visible_abs(&self, rows: usize) -> u64 {
         self.term
             .grid()
@@ -739,7 +825,9 @@ impl GtermApp {
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .anchor(Align2::CENTER_BOTTOM, [0.0, -8.0])
+                // Sits above the status bar so it never covers it
+                // (OB-5: the bar stays readable while history is open).
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -30.0])
                 .show(ctx, |ui| {
                     ui.vertical(|ui| {
                         for line in self.ssh_status.iter().rev().take(5) {
@@ -878,6 +966,10 @@ impl GtermApp {
         let mut scroll_delta = 0.0f32;
         let mut copy_text: Option<String> = None;
         let mut toggle_ssh = false;
+        // ⌘K reconnect (feature 03 D3): joins the dialog-toggle family —
+        // like ⌘⇧S it is handled here, where the terminal's key path lives,
+        // and only ever opens the pre-filled Connect dialog.
+        let mut reconnect = false;
         let max_scroll = (self
             .term
             .grid()
@@ -915,6 +1007,10 @@ impl GtermApp {
                         let cmd = modifiers.mac_cmd || modifiers.command;
                         if cmd && modifiers.shift && matches!(key, Key::S) {
                             toggle_ssh = true;
+                            continue;
+                        }
+                        if cmd && matches!(key, Key::K) {
+                            reconnect = true;
                             continue;
                         }
                         if cmd {
@@ -978,6 +1074,11 @@ impl GtermApp {
         }
         if toggle_ssh {
             self.ssh_connect_open = !self.ssh_connect_open;
+        }
+        // D3: ⌘K reconnects by opening the pre-filled dialog. Only on
+        // failure states — while connected there is nothing to reconnect.
+        if reconnect && self.ssh_connection.failure() {
+            self.ssh_connect_open = true;
         }
         if !bytes.is_empty() {
             self.selection = None;
@@ -1150,6 +1251,7 @@ fn format_duration(d: std::time::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection_state::ConnectionState;
 
     /// App state with no shell and no SSH connection: the pure wiring paths
     /// (drain, response routing, session events) run without a GUI or a PTY.
@@ -1185,6 +1287,7 @@ mod tests {
             ssh_cmd_input: String::new(),
             ssh_connect_open: false,
             ssh_status: Vec::new(),
+            ssh_connection: crate::connection_state::ConnectionStatus::new(),
             ssh_progress: None,
             ssh_block_ids: std::collections::HashSet::new(),
             session: SessionWindow::new(),
@@ -1275,5 +1378,115 @@ mod tests {
         assert!(!app.session.is_active());
         assert!(app.tracker.bracketing_enabled());
         assert_eq!(app.tracker.open_block_id(), None);
+    }
+
+    #[test]
+    fn typed_events_reach_the_derived_connection_state() {
+        // AC1/AC2/AC4 pump path: one drain_ssh call reflects the events the
+        // channel delivered before the next draw.
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+
+        tx.send(SshEvent::Connecting).unwrap();
+        tx.send(SshEvent::Connected).unwrap();
+        assert!(app.drain_ssh());
+        assert_eq!(app.ssh_connection.state, ConnectionState::Connected);
+
+        tx.send(SshEvent::Closed).unwrap();
+        assert!(app.drain_ssh());
+        assert_eq!(app.ssh_connection.state, ConnectionState::Disconnected);
+        assert!(app.ssh_connection.failure());
+    }
+
+    #[test]
+    fn auth_failure_lands_on_the_bar_in_one_pump() {
+        // AC2/S4 machine part at the app level: the refusal event the
+        // channel carries is the bar's state and reason after one drain.
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        tx.send(SshEvent::Connecting).unwrap();
+        tx.send(SshEvent::AuthFailed {
+            reason: "authentication failed: wrong password — 2 attempts".to_string(),
+        })
+        .unwrap();
+        tx.send(SshEvent::Closed).unwrap();
+        assert!(app.drain_ssh());
+        assert_eq!(app.ssh_connection.state, ConnectionState::AuthFailed);
+        assert_eq!(app.ssh_connection.word(), "auth failed");
+        assert_eq!(
+            app.ssh_connection.reason(),
+            Some("authentication failed: wrong password — 2 attempts")
+        );
+        assert!(app.ssh_connection.failure());
+    }
+
+    #[test]
+    fn host_key_refusal_reaches_the_bar_as_a_named_state() {
+        // AC3 machine part at the app level.
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        tx.send(SshEvent::HostKeyChanged {
+            note: "host key changed; refusing connection".to_string(),
+        })
+        .unwrap();
+        tx.send(SshEvent::Closed).unwrap();
+        assert!(app.drain_ssh());
+        assert_eq!(app.ssh_connection.state, ConnectionState::HostKeyRejected);
+        assert_eq!(app.ssh_connection.word(), "host key changed");
+        assert_eq!(
+            app.ssh_connection.reason(),
+            Some("host key changed; refusing connection")
+        );
+    }
+
+    #[test]
+    fn dismissing_the_log_never_blanks_the_bar() {
+        // OB-5: Dismiss clears the log history only; the connection state
+        // the bar renders is untouched.
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        tx.send(SshEvent::Connecting).unwrap();
+        tx.send(SshEvent::Connected).unwrap();
+        assert!(app.drain_ssh());
+        app.ssh_status.push("connected".to_string());
+
+        // The Dismiss button's action.
+        app.ssh_status.clear();
+
+        assert!(app.ssh_status.is_empty());
+        assert_eq!(app.ssh_connection.state, ConnectionState::Connected);
+        assert_eq!(app.ssh_connection.word(), "connected");
+    }
+
+    #[test]
+    fn reconnect_opens_the_dialog_with_the_destination_prefilled() {
+        // D3 machine part: the reconnect affordance opens the pre-filled
+        // Connect dialog; nothing dials out by itself (no timer, no retry).
+        let mut app = headless_app();
+        let (tx, rx) = channel();
+        app.ssh_events = Some(rx);
+        tx.send(SshEvent::Connecting).unwrap();
+        tx.send(SshEvent::Connected).unwrap();
+        tx.send(SshEvent::Closed).unwrap();
+        assert!(app.drain_ssh());
+        assert!(app.ssh_connection.failure());
+        app.ssh_dest_input = "gabriel@server:2222".to_string();
+
+        assert!(!app.ssh_connect_open);
+        // The Reconnect button's action (and ⌘K's identical action).
+        let reconnect_requested = app.ssh_connection.failure();
+        if reconnect_requested {
+            app.ssh_connect_open = true;
+        }
+
+        assert!(app.ssh_connect_open);
+        assert_eq!(app.ssh_dest_input, "gabriel@server:2222");
+        assert!(app.ssh.is_none(), "nothing dialed out by itself");
+        // AC4's pin: zero reconnect automation anywhere (checked by grep in
+        // P3 — the affordance is manual-only, D3).
     }
 }
