@@ -1,7 +1,7 @@
 ---
 type: feature
 scope: small
-ac-hash: 82c8f7559c75dce8763226fbd319829b387997b86bc7fe97f0f1ec58644ea9f9
+ac-hash: 30ebec62dee2db512eb3bd4e9f109136c187f62b0395a9ac514bb9ea788ca206
 roadmap_summary: copy always reflects the visible block output (snapshot primary, current-grid fallback, multi-line-aware), rerun re-injects on the block's own channel, ⋮ disables (never hides) non-applicable actions
 ---
 
