@@ -238,7 +238,7 @@ Append-only. `L1` is the request verbatim; every later line carries one kind tok
 
 ## Next
 
-P2 closed: the PR is open against `main` with `Closes #5`, roadmap row 04 `done · [PR link]`. Remaining relay work — the final coherence-review leg (fresh context): review the whole relay result against the charter (SPEC `## Acceptance criteria`, ac-hash `f2aef73a…`) and project guidance, run `/review-change` receipt posting, record `Review: receipt current at <40-hex>`, `runner relay check 04-input-focus-after-overlays` PASS, baton → Complete. The visible half of every AC stays the owner's `manual:` check on the Mac.
+P2 closed: the PR is open against `main` with `Closes #5` (https://github.com/gtrabanco/gterm/pull/22), roadmap row 04 settled `done · [#22](https://github.com/gtrabanco/gterm/pull/22)` through the roadmap writer. Remaining relay work — the final coherence-review leg (fresh context): review the whole relay result against the charter (SPEC `## Acceptance criteria`, ac-hash `f2aef73a…`) and project guidance, run `/review-change` receipt posting, record `Review: receipt current at <40-hex>`, `runner relay check 04-input-focus-after-overlays` PASS, baton → Complete. The visible half of every AC stays the owner's `manual:` check on the Mac.
 
 ## References
 
