@@ -19,7 +19,7 @@ is deliberately folder-free — the thin row is the idea).
 | 01 | ssh-auth-non-interactive | done · [#17](https://github.com/gtrabanco/gterm/pull/17) |  | issue #2 — ssh: non-interactive input loops on the password prompt forever |
 | 02 | ssh-remote-interactive-pty | done · [#20](https://github.com/gtrabanco/gterm/pull/20) | 01 | issue #3 — ssh: remote interactive session (PTY channel), not just exec |
 | 03 | ssh-connection-state | done · [#21](https://github.com/gtrabanco/gterm/pull/21) |  | issue #4 — ssh: visible and honest connection state in the tab |
-| 04 | input-focus-after-overlays | idea | | issue #5 — input focus returns after UI actions (close menu, open tab, search) |
+| 04 | input-focus-after-overlays | done · [#22](https://github.com/gtrabanco/gterm/pull/22) |  | issue #5 — input focus returns after UI actions (close menu, open tab, search) |
 | 05 | block-copy-rerun | idea | | issue #6 — blocks: copy and rerun reliable in every case |
 | 06 | scrollback-perf | idea | | issue #7 — scrollback: performance and memory limits with massive output |
 | 07 | warp-rebuild-increments | idea | | issue #8 — Warp look rebuilt in verified increments (warp-redesign branch as reference only, never merged directly) |

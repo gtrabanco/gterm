@@ -112,7 +112,16 @@ never by re-reading the screen`.
    The password never reaches the bar (the machine consumes typed events,
    never credential strings).
 
-6. **Config is TOML with total defaults.** Missing file = working defaults
+7. **Keyboard focus is surrendered at every overlay close.** No widget is
+   ever granted focus (no hidden TextEdit — a focused TextEdit routes macOS
+   KeyDown through AppKit IME, which hung the window); instead the focused
+   widget's id is surrendered when the block menu, the SSH dialog or the
+   log window closes, so `handle_keys`' gate (`focused().is_none()`) passes
+   and the next keystroke reaches the shell. Escape closes the block menu
+   and is consumed — no `\x1b` leaks to the PTY from the close itself.
+   Every new overlay routes its close through the same shared helper.
+
+8. **Config is TOML with total defaults.** Missing file = working defaults
    (`SF Mono`, dark, 10k scrollback). Values are clamped, not rejected.
 
 ## Tests
@@ -138,9 +147,9 @@ push to main.
 - [x] v0.1 — stability fixes carried over: no system-font fallback
       (startup freeze on macOS 27), build stamp on stderr
 - [~] v0.2 — daily robustness: SSH auth/keyboard-interactive, remote
-      interactive PTY session, visible connection state (#2–#4 done),
-      focus after overlays, copy/rerun edge cases, scrollback perf budget
-      (#5–#7) remain
+      interactive PTY session, visible connection state, focus after
+      overlays (#2–#5 done), copy/rerun edge cases, scrollback perf budget
+      (#6–#7) remain
 - [ ] v0.3 — Warp look rebuilt in verified increments: top bar, sidebar
       tabs, block cards, pinned input, file viewer (#8)
 - [ ] v0.4 — own features: sftp v2 (progress/cancel/queue), workflows
