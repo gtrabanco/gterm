@@ -29,7 +29,7 @@ is deliberately folder-free — the thin row is the idea).
 | 11 | core-purity-guard | idea | | issue #15 — feat(core): enforce gterm-core purity (no I/O, no tokio, no GPU) with a machine check |
 | 12 | ui-no-io-guard | idea | | issue #16 — feat(app): enforce the UI-thread-never-does-I/O boundary with a machine check |
 
-*(Rows 01–12 are the `idea` snapshot of every open forge issue with feature scope — the full plan to the terminal the owner wants, one row per issue. Milestone v0.1's stability and verification issues (#1, #12–#14) are materialized in phase P0 below; fix rows enter the `## Fixes` table only when their unit is cut. A row becomes a unit folder under `docs/features/` at `/unit-lane` cut time; feature 01 is the next unit to cut.)*
+*(Rows 01–12 are the `idea` snapshot of every open forge issue with feature scope — the full plan to the terminal the owner wants, one row per issue. Milestone v0.1's stability and verification issues (#1, #12–#14) are materialized in phase P0 below; fix rows enter the `## Fixes` table only when their unit is cut. A row becomes a unit folder under `docs/features/` at `/unit-lane` cut time; features 01–04 are cut and merged, feature 05 (issue #6) is the next unit to cut.)*
 
 ## Objectives and phases (optional)
 
@@ -60,7 +60,7 @@ here as work moves; the frozen evidence stays in `REPOSITORY_STATE.md`.
 |----|-----------|--------|-----------------------|
 | W1 | Push `main` to origin (scaffold commits) | **done** 2026-12-22 | `origin/main` = `bad8ad3`; up to date; secret scan PASS |
 | W2 | v0.1 gate: owner verifies the rollback build on the Mac (issue #1); stability chain #12–#14 | open — manual on the Mac | REPOSITORY_STATE P2/I1; charter D7 (one day of real use) |
-| W3 | v0.2 daily robustness — features 01–06 (issues #2–#7), sequential units | **next** | charter active objective; each unit through `/unit-lane` → `execute-phase` |
+| W3 | v0.2 daily robustness — features 01–06 (issues #2–#7), sequential units | **in progress** — 01–04 done (PRs #17/#20/#21/#22, issues #2–#5 closed), 05–06 remain | charter active objective; each unit through `/unit-lane` → `execute-phase` |
 | W4 | v0.3 Warp rebuild in verified increments (feature 07 / issue #8; the `warp-redesign` branch is the reference, no direct merge); then v0.4 own features (08–10 / issues #9–#11) | queued after W3 | issue #8 increment order (top bar → tabs → block cards → pinned input → file viewer); one day of real use per increment |
 | W5 | Boundary machine checks — features 11–12 (issues #15/#16) | queued | REPOSITORY_STATE P5; `docs/workflow/BOUNDARY_ENFORCEMENT.md` |
 
