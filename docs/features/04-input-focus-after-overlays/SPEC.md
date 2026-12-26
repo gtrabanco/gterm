@@ -11,8 +11,8 @@ roadmap_summary: keyboard focus returns to the PTY input after closing any overl
 
 ```text
 doc-provenance@1
-written_by: agentic-workflow@5.0.1
-schema: @gtrabanco/agentic-workflow-schema@5.0.1
+written_by: agentic-workflow@5.1.0-canary.20261225.2
+schema: @gtrabanco/agentic-workflow-schema@5.1.0-canary.20261225.2
 format: unit-doc@2
 grammars: {"findings-table":1,"log-kind":1,"obligations":1,"unit-doc":1}
 created_by: {"tool":"pi","model":{"name":"GLM","version":"5.3 Flash"},"reasoning_effort":"max"}
@@ -235,6 +235,8 @@ Append-only. `L1` is the request verbatim; every later line carries one kind tok
   - **E11** — 2026-12-26, `runner diff-guard --base 8ac622a` (P1+P2 accumulated) · exit 0 · `DIFF-GUARD PASS — Lines: 246 (+239/-7) · Files: 2 (limit 8)`; P2 alone = 93 lines / 1 file; `runner relevant-files docs/features/04-input-focus-after-overlays/SPEC.md --base 8ac622a` · exit 0 · `covered 1, logged 0, unlogged 0 (2 changed)`.
   - **E12** — 2026-12-26, `runner relay obligations 04-input-focus-after-overlays` (after this commit's obligation rows moved to `verified` — the pre-fold run reported the six rows open) · exit 0 · `rows: 6 · verified: 6 · open: 0 · verdict: PASS`.
   - Scope: P2 opened the PR with `Closes #5` and settled roadmap row 04 (E13); the final coherence-review leg remains per triage `relay-next`.
+- **R1** — 2026-12-26, review-change (final coherence review, leg 3; fused-inline topology, review-verify isolated) · HEAD 27a174ddbaff45b8c1eb33c0163e9069fe4807de · scope branch diff vs `main` · axes run code/security/verify/design/a11y/perf · skipped desert/SEO/brand (no matching surface) · Cycle: 1 · Decision REVIEW-PASS · findings 0 material, 1 refuted candidate (outside-click close ordering — refuted: close_block_menu runs after handle_mouse returns, interference impossible; direct read + trace) · 1 report-note (dialog outside-click decline — pre-existing behavior, unchanged by this unit).
+- **G4** — 2026-12-26, `bash scripts/local-gate.mjs --json /tmp/gterm-leg3-gate.json` at review time · HEAD 27a174ddbaff45b8c1eb33c0163e9069fe4807de · cmds fmt · clippy -D warnings · cargo test --workspace | exit 0 · gate PASSED (3 steps) · workspace 90 passed / 0 failed / 1 ignored · manifest 860eed7d93d0831725b34a773556aa24dd99bb228bf0f6ec9b338d32c45cf94e · AC integrity: AC-section hash matches triage `f2aef73a…` (ac-hash reproduced exactly from section bytes).
 
 ## Next
 
