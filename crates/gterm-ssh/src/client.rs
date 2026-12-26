@@ -32,7 +32,23 @@ pub struct SshCredentials {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum SshEvent {
+    /// The connection task started; the handshake and authentication follow.
+    /// Emitted before any network wait so the UI can show progress
+    /// immediately (feature 03, D2).
+    Connecting,
     Connected,
+    /// Authentication was refused, carrying feature-01's honest failure
+    /// message verbatim (`failure_message_after_attempts`) — the status bar
+    /// shows it without parsing error strings (feature 03, D2).
+    AuthFailed {
+        reason: String,
+    },
+    /// The known_hosts MITM guard refused the server key (host seen before
+    /// under a different key). `note` names the refusal verbatim
+    /// (feature 03, D4).
+    HostKeyChanged {
+        note: String,
+    },
     /// An exec started; the app prints a synthetic prompt line for the block.
     ExecStarted(String),
     Output(Vec<u8>),
@@ -90,7 +106,11 @@ struct ClientHandler {
     known_hosts: PathBuf,
     host: String,
     port: u16,
-    errors: Vec<String>,
+    /// Guard refusals (host key changed), shared with `run`: `client::connect`
+    /// consumes the handler and returns no handler on failure, so a plain
+    /// field would be dropped unread — exactly the swallowed-error bug this
+    /// crate had (feature 03, D4).
+    errors: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -132,6 +152,8 @@ impl client::Handler for ClientHandler {
                     == format!("{} {}", self.host, self.port)
             }) {
                 self.errors
+                    .lock()
+                    .expect("host-key refusal notes mutex")
                     .push("host key changed; refusing connection".to_string());
                 return Ok(false);
             }
@@ -177,11 +199,10 @@ impl SshClient {
                         .build()
                         .expect("tokio runtime");
                     rt.block_on(async move {
-                        if let Err(e) = run(target, credentials, op_tx, op_rx, events.clone()).await
-                        {
-                            let _ = events.send(SshEvent::Error(e));
-                            let _ = events.send(SshEvent::Closed);
-                        }
+                        // `run` reports every connect/auth failure itself as
+                        // a typed event (AuthFailed/HostKeyChanged/Error)
+                        // followed by Closed; nothing is swallowed here.
+                        let _ = run(target, credentials, op_tx, op_rx, events).await;
                     });
                 }
             })
@@ -219,19 +240,49 @@ async fn run(
         .clone()
         .unwrap_or_else(|| Path::new(&home).join(".ssh").join("known_hosts"));
 
+    // Typed progress first: the UI shows "connecting" before any network
+    // wait (feature 03, D2).
+    let _ = events.send(SshEvent::Connecting);
+
     let config = Arc::new(client::Config::default());
+    let handler_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let handler = ClientHandler {
         known_hosts,
         host: target.host.clone(),
         port: target.port,
-        errors: Vec::new(),
+        errors: Arc::clone(&handler_errors),
     };
     let addr = (target.host.as_str(), target.port);
-    let mut session = client::connect(config, addr, handler)
-        .await
-        .map_err(|e| format!("connect: {e}"))?;
+    let mut session = match client::connect(config, addr, handler).await {
+        Ok(s) => s,
+        Err(e) => {
+            // A handshake failure with guard notes is the known_hosts MITM
+            // refusal (russh answers `check_server_key == false` with
+            // `Error::UnknownKey` after kex): name it as such instead of a
+            // bare connect error (feature 03, D4). Only a guard refusal
+            // produces notes, so the mapping stays honest.
+            let notes = handler_errors
+                .lock()
+                .expect("host-key refusal notes mutex")
+                .clone();
+            if let Some(note) = notes.into_iter().next() {
+                let _ = events.send(SshEvent::HostKeyChanged { note });
+            } else {
+                let _ = events.send(SshEvent::Error(format!("connect: {e}")));
+            }
+            let _ = events.send(SshEvent::Closed);
+            return Ok(());
+        }
+    };
 
-    authenticate(&mut session, &target, &home, &credentials).await?;
+    if let Err(reason) = authenticate(&mut session, &target, &home, &credentials).await {
+        // Auth refused: feature-01's already-honest message travels verbatim
+        // (feature 03, D2). The connection — and the event stream — ends
+        // after the refusal, as the old Error + Closed path did.
+        let _ = events.send(SshEvent::AuthFailed { reason });
+        let _ = events.send(SshEvent::Closed);
+        return Ok(());
+    }
 
     let _ = events.send(SshEvent::Connected);
     let mut sess = SessionState::default();

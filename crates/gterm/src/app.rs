@@ -305,6 +305,24 @@ impl GtermApp {
                     self.ssh_status.push("connected".to_string());
                     changed = true;
                 }
+                Ok(SshEvent::Connecting) => {
+                    // Feature 03 P1: typed progress event; the status bar
+                    // (P2) derives the state from it — the log keeps history.
+                    self.ssh_status.push("connecting".to_string());
+                    changed = true;
+                }
+                Ok(SshEvent::AuthFailed { reason }) => {
+                    // P1: the honest refusal text lands verbatim in the log;
+                    // the status-bar state machine (P2) derives auth-failed.
+                    self.ssh_status.push(reason);
+                    changed = true;
+                }
+                Ok(SshEvent::HostKeyChanged { note }) => {
+                    // P1: the MITM refusal is no longer swallowed — it is
+                    // named verbatim (D4); the status bar (P2) owns the state.
+                    self.ssh_status.push(note);
+                    changed = true;
+                }
                 Ok(SshEvent::SessionStarted) => {
                     // One session per client (D1): a second start is refused
                     // there; if a duplicate event still arrives it must not

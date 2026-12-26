@@ -17,15 +17,27 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const TMO: Duration = Duration::from_secs(10);
-const TEST_PASSWORD: &str = "sesame";
+pub(crate) const TEST_PASSWORD: &str = "sesame";
 
 /// Counters shared with every connection's handler.
 #[derive(Clone)]
-struct TestServerFactory {
+pub(crate) struct TestServerFactory {
     auths: Arc<AtomicUsize>,
     ptys: Arc<AtomicUsize>,
     shells: Arc<AtomicUsize>,
     window_changes: Arc<AtomicUsize>,
+}
+
+impl TestServerFactory {
+    /// Zeroed counters for tests exercising only the connect/auth path.
+    pub(crate) fn new() -> Self {
+        Self {
+            auths: Arc::new(AtomicUsize::new(0)),
+            ptys: Arc::new(AtomicUsize::new(0)),
+            shells: Arc::new(AtomicUsize::new(0)),
+            window_changes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 impl server::Server for TestServerFactory {
@@ -43,7 +55,7 @@ impl server::Server for TestServerFactory {
 /// Accepts the test password; accepts session channels, confirms PTY and
 /// shell requests, counts window changes, echoes stdin back, and answers
 /// exec with a fixed line.
-struct TestServer {
+pub(crate) struct TestServer {
     auths: Arc<AtomicUsize>,
     ptys: Arc<AtomicUsize>,
     shells: Arc<AtomicUsize>,
@@ -145,7 +157,10 @@ impl server::Handler for TestServer {
     }
 }
 
-async fn spawn_server(factory: TestServerFactory) -> ResolvedTarget {
+/// Loopback SSH server on an ephemeral port: a fresh random host key per
+/// spawn. Shared with feature-03's connection-state contract tests
+/// (`connection_tests.rs`) — one harness, no duplicated server code.
+pub(crate) async fn spawn_server(factory: TestServerFactory) -> ResolvedTarget {
     let host_key = PrivateKey::random(&mut rng(), Algorithm::Ed25519).unwrap();
     let mut config = server::Config::default();
     config.keys.push(host_key);
@@ -198,23 +213,30 @@ fn connect_client(target: &ResolvedTarget) -> (SshClient, Receiver<SshEvent>, Te
         tx,
     );
     let first = rx.recv_timeout(TMO).unwrap();
+    // Feature 03 (D2): Connecting now precedes Connected on every connection.
     assert!(
-        matches!(first, SshEvent::Connected),
-        "expected Connected first, got {first:?}"
+        matches!(first, SshEvent::Connecting),
+        "expected Connecting first, got {first:?}"
     );
+    let second = rx.recv_timeout(TMO).unwrap();
+    match second {
+        SshEvent::Connected => {}
+        SshEvent::Error(e) => panic!("connect failed: {e}"),
+        other => panic!("expected Connected second, got {other:?}"),
+    }
     (client, rx, guard)
 }
 
 /// Keeps the throwaway known-hosts directory alive for the whole test and
 /// cleans it up afterwards.
-struct TempGuard {
-    path: std::path::PathBuf,
+pub(crate) struct TempGuard {
+    pub(crate) path: std::path::PathBuf,
     #[allow(dead_code)] // dropped last: the RemoveDirOnDrop keeps the dir alive
     cleanup: tempfile_cleanup::Handle,
 }
 
 impl TempGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
             "gterm-ssh-test-{}-{:?}",
             std::process::id(),
