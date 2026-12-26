@@ -192,7 +192,7 @@ Budget: strong
 Fused: design + plan — one investigate→orient→ask→decide pass, carriers separated (activity-fusion@1)
 ```
 
-The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: ask (relay.seam; absent = relays)` — the seam question was answered by the owner's standing instruction (L1: relay legs; INV-010) and recorded in unit-01 D3 / unit-02 L1; the lane does not re-ask. Legs: 4 = 3 phases + 1 coherence review. relay-next: all legs done — `Review: receipt current at efb8361fd5c62efe440476a93e96ab26dcdcea66 · pr https://github.com/gtrabanco/gterm/pull/21`; relay closed.
+The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: ask (relay.seam; absent = relays)` — the seam question was answered by the owner's standing instruction (L1: relay legs; INV-010) and recorded in unit-01 D3 / unit-02 L1; the lane does not re-ask. Legs: 4 = 3 phases + 1 coherence review. relay-next: all legs done — `Review: receipt current at c18f69157d4ef8a264ff93b4bd115d4ecb6c96c1 · pr https://github.com/gtrabanco/gterm/pull/21`; relay closed.
 
 ## Findings
 
@@ -227,7 +227,7 @@ The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: as
 
 Relay closed (owner's standing answer, L1): legs 1–3 = P1/P2/P3, leg 4 = coherence review — APPROVED attempt 1 of 3 at `efb8361` (R1). PR #21 open against `main` with `Closes #4`; roadmap row 03 `done · [#21](…)`.
 
-→ Next: `Review: receipt current at efb8361fd5c62efe440476a93e96ab26dcdcea66 · pr https://github.com/gtrabanco/gterm/pull/21` — relay check PASS, baton Complete; the merge gate (`/audit-pr` #21) and the `manual:` checks (AC1 visible bar, AC4 ⌘→K on the Mac) remain with the owner.
+→ Next: `Review: receipt current at c18f69157d4ef8a264ff93b4bd115d4ecb6c96c1 · pr https://github.com/gtrabanco/gterm/pull/21` — relay check PASS, baton Complete; the merge gate (`/audit-pr` #21) and the `manual:` checks (AC1 visible bar, AC4 ⌘→K on the Mac) remain with the owner.
 
 ## References
 
