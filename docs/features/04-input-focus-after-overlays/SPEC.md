@@ -243,6 +243,7 @@ P2 closed: the PR is open against `main` with `Closes #5` (https://github.com/gt
 ## References
 
 - forge issue #5 (https://github.com/gtrabanco/gterm/issues/5)
+- PR #22 — https://github.com/gtrabanco/gterm/pull/22 (the settle commit carries this URL)
 - roadmap row 04 (`docs/ROADMAP.md` §Features)
 - unit-03 precedent (`docs/features/03-ssh-connection-state/`) — lane shape, standing instruction receipts
 - egui 0.38 `Memory` focus API — version-pin receipt, INV-006c
