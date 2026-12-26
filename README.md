@@ -61,8 +61,14 @@ crates/
 ```
 
 Data flow: `PTY/SSH bytes -> gterm-core Term (vte) -> Grid + BlockTracker ->
-app renders grid and block overlays; copy always comes from block snapshots,
-never by re-reading the screen`.
+app renders grid and block overlays; 'Copy output' serves the block's stored
+snapshot first and falls back to the grid's still-living portion of the
+block's line range only when no snapshot was retained (invariant #2; the
+command lines never copy)`.
+
+Every non-applicable action in the block menu renders disabled, never hidden
+(a session block's Rerun, Copy output on a block with no output region, Copy
+command + output without a stored snapshot).
 
 ### Architecture decisions
 
@@ -148,8 +154,8 @@ push to main.
       (startup freeze on macOS 27), build stamp on stderr
 - [~] v0.2 — daily robustness: SSH auth/keyboard-interactive, remote
       interactive PTY session, visible connection state, focus after
-      overlays (#2–#5 done), copy/rerun edge cases, scrollback perf budget
-      (#6–#7) remain
+      overlays (#2–#5 done), copy/rerun edge cases (#6 done), scrollback perf
+      budget (#7) remains
 - [ ] v0.3 — Warp look rebuilt in verified increments: top bar, sidebar
       tabs, block cards, pinned input, file viewer (#8)
 - [ ] v0.4 — own features: sftp v2 (progress/cancel/queue), workflows
