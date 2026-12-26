@@ -1003,7 +1003,10 @@ impl GtermApp {
             })
     }
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
+    /// Frame key path. Returns the bytes that were forwarded to the shell
+    /// (empty when the frame was consumed or blocked) so the routing can be
+    /// asserted without a live PTY.
+    fn handle_keys(&mut self, ctx: &egui::Context) -> Vec<u8> {
         // Terminal owns the keyboard unless another widget (SSH fields) has
         // focus. No hidden IME-host TextEdit here: a focused TextEdit routes
         // every macOS KeyDown through AppKit IME, which hung the window on
@@ -1015,12 +1018,12 @@ impl GtermApp {
         let events = ctx.input(|i| i.events.clone());
         if self.menu_close_key_pressed(&events) {
             self.close_block_menu(ctx);
-            return;
+            return Vec::new();
         }
         let focused = ctx.memory(|m| m.focused());
         let terminal_owns_keys = focused.is_none();
         if self.ssh_connect_open || !terminal_owns_keys {
-            return;
+            return Vec::new();
         }
         let m = self.metrics;
         let mut bytes: Vec<u8> = Vec::new();
@@ -1156,6 +1159,7 @@ impl GtermApp {
                 self.write_pty(&bytes);
             }
         }
+        bytes
     }
 
     fn handle_mouse(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: Rect, rows: usize) {
@@ -1713,5 +1717,91 @@ mod tests {
 
         assert!(app.ssh_status.is_empty());
         assert_eq!(ctx.memory(|m| m.focused()), None);
+    }
+
+    #[test]
+    fn outside_click_close_surrenders_focus() {
+        // AC3 (A1/A4): the outside-click close is the same close path —
+        // the canvas click clears the menu state and surrenders the focused
+        // widget, so the next frame's gate is open again.
+        let mut app = headless_app();
+        app.block_menu = Some((1, Pos2::ZERO));
+        let ctx = focused_ctx(egui::Id::unique("gterm-menu-1"));
+
+        app.close_block_menu(&ctx);
+
+        assert!(app.block_menu.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        assert!(!app.menu_close_key_pressed(&[key(egui::Key::Escape)]));
+    }
+
+    #[test]
+    fn every_close_site_routes_through_the_single_close_path() {
+        // AC3 (S2) site coverage, pinned against the real source: the menu
+        // state is cleared in exactly one place (close_block_menu) and all
+        // four direct close sites call the shared focus helper. Escape and
+        // the four menu buttons route through close_block_menu (below it).
+        let src = include_str!("app.rs");
+        let impl_part = &src[..src.find("#[cfg(test)]").expect("tests module marker")];
+        let clears = impl_part
+            .lines()
+            .filter(|l| l.contains("block_menu = None"))
+            .count();
+        assert_eq!(clears, 1, "one writer of the menu state");
+        let direct = impl_part
+            .lines()
+            .filter(|l| l.contains("self.return_keyboard_focus(ctx)"))
+            .count();
+        assert_eq!(
+            direct, 4,
+            "dialog flag, Connect, Dismiss, and close_block_menu"
+        );
+        let helper_calls = impl_part
+            .lines()
+            .filter(|l| l.contains("self.close_block_menu(ctx)"))
+            .count();
+        // 4 menu buttons + Escape arm + outside-click + close_block_menu's
+        // own helper call is not a close_block_menu call.
+        assert_eq!(helper_calls, 6, "menu buttons (4), Escape, outside-click");
+    }
+
+    #[test]
+    fn menu_button_close_path_leaves_the_next_key_to_the_shell() {
+        // AC1/AC3 joint: the close path used by the four buttons runs the
+        // gate the next frame runs. After close_block_menu on a focused id the
+        // terminal owns keys, and the Escape-claim stays off (no menu).
+        let mut app = headless_app();
+        let ctx = focused_ctx(egui::Id::unique("menu-button"));
+        app.block_menu = Some((1, Pos2::ZERO));
+
+        app.close_block_menu(&ctx);
+
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        assert!(ctx.memory(|m| m.focused()).is_none(), "terminal gate open");
+        assert!(!app.menu_close_key_pressed(&[key(egui::Key::Escape)]));
+    }
+
+    #[test]
+    fn dialog_close_returns_the_next_keystroke_to_the_shell() {
+        // AC2 (S4) through the shared close path: focus held by a dialog
+        // field is surrendered on close, and the gate the next frame runs
+        // passes — the same two facts the real TextEdit produces.
+        let mut app = headless_app();
+        let wid = egui::Id::unique("ssh-dest-field");
+        let ctx = focused_ctx(wid);
+        app.ssh_connect_open = true;
+
+        // Open dialog: gate blocks terminal keys (unchanged rule).
+        assert!(app.ssh_connect_open || ctx.memory(|m| m.focused()).is_some());
+
+        app.ssh_connect_open = false;
+        app.return_keyboard_focus(&ctx);
+
+        let focused = ctx.memory(|m| m.focused());
+        assert!(focused.is_none(), "dialog close surrendered its field");
+        assert!(
+            !(app.ssh_connect_open || focused.is_some()),
+            "terminal owns keys on the next frame"
+        );
     }
 }

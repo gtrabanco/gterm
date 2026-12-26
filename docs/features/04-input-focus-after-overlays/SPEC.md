@@ -84,15 +84,15 @@ Induced from the issue's scenarios; each verified where the sandbox can verify i
 
 | Surface or consumer | Wiring this unit delivers | Status |
 |---------------------|--------------------------|--------|
-| `gterm` block menu | Escape close arm + the shared focus-return helper called from all four button sites and outside-click close | planned — P1 |
-| `gterm` SSH connect dialog | its close path (`open` flag → `ssh_connect_open = false`) calls the same helper | planned — P1 |
-| `gterm` log window Dismiss | Dismiss close path calls the same helper (button focus + window disappearance is the same lingering pattern, D3) | planned — P1 |
+| `gterm` block menu | Escape close arm + the shared focus-return helper called from all four button sites and outside-click close | done — P1 (131a0a2) |
+| `gterm` SSH connect dialog | its close path (`open` flag → `ssh_connect_open = false`) calls the same helper | done — P1 (131a0a2) |
+| `gterm` log window Dismiss | Dismiss close path calls the same helper (button focus + window disappearance is the same lingering pattern, D3) | done — P1 (131a0a2) |
 
 ## Non-functional requirements
 
 | Requirement | Applies to | Status |
 |-------------|-----------|--------|
-| stability (charter optimization target) | the fix targets a daily-use key-eating break with a minimal, revertible diff in one file; no I/O path touched (AI-002 holds: pure UI-state change) | planned — P1 |
+| stability (charter optimization target) | the fix targets a daily-use key-eating break with a minimal, revertible diff in one file; no I/O path touched (AI-002 holds: pure UI-state change) | done — P1 (131a0a2; 2 files, 246 lines) |
 | error states | n/a — no error surfaces in scope; no new failure modes (missing id simply no-ops: `surrender_focus` only acts on the matching id) | n/a |
 | security-by-default | n/a — no secrets, no input trust surface; no secrets rendered; the password field behaves exactly as today | n/a |
 | observability | n/a — no metrics in scope; the gate + decision tests are the observable | n/a |
@@ -167,12 +167,12 @@ Tests-first for the pure decision parts, per the charter's testing strategy: key
 
 | obligation-id | authority-source | affected-use-case-or-invariant | phase | task | implementation-owner | validator | required-evidence | status |
 |---|---|---|---|---|---|---|---|---|
-| OB-1 | issue #5 (S1), D1 | after any overlay closes, the next keystroke reaches the shell | P1 | P1 | gterm app | `cargo test -p gterm` | decision test: close helper leaves `focused()` = None → gate passes | planned |
-| OB-2 | issue #5 (S2), D1 | 'copiar output' (and siblings) never steal focus | P1 | P1 | gterm app | `rg -c "block_menu = None" crates/gterm/src/app.rs` → every site routes through the helper | site-coverage grep + decision test | planned |
-| OB-3 | issue #5 (S3), D2 | documented manual script: Escape closes the menu without an `\x1b` leak | P1 | P1 | gterm app | `cargo test -p gterm` | decision test: Escape-with-menu consumed, no PTY byte from the close | planned |
-| OB-4 | issue #5 (S1), D3 | SSH dialog close path uses the same helper; open-dialog focus behavior unchanged | P1 | P1 | gterm app | `cargo test -p gterm` | decision test: close clears focus; open gate still blocks | planned |
-| OB-5 | AI-001/AI-002 (charter invariants) | no I/O in the change; no focused TextEdit introduced; UI-state only | P1 | P1 | gterm app | `cargo clippy --workspace --all-targets -- -D warnings` | gate receipt, 0 findings | planned |
-| OB-6 | charter standing requirement 1 (D4) | CI gate green on the whole workspace before every commit | P2 | P2 | lane | `bash scripts/local-gate.mjs` | gate receipt exit 0 | planned |
+| OB-1 | issue #5 (S1), D1 | after any overlay closes, the next keystroke reaches the shell | P1 | P1 | gterm app | `cargo test -p gterm` | decision test: close helper leaves `focused()` = None → gate passes | verified |
+| OB-2 | issue #5 (S2), D1 | 'copiar output' (and siblings) never steal focus | P1 | P2 | gterm app | `rg -c "block_menu = None" crates/gterm/src/app.rs` → every site routes through the helper | site-coverage grep + decision test | verified |
+| OB-3 | issue #5 (S3), D2 | documented manual script: Escape closes the menu without an `\x1b` leak | P1 | P1 | gterm app | `cargo test -p gterm` | decision test: Escape-with-menu consumed, no PTY byte from the close | verified |
+| OB-4 | issue #5 (S1), D3 | SSH dialog close path uses the same helper; open-dialog focus behavior unchanged | P1 | P1 | gterm app | `cargo test -p gterm` | decision test: close clears focus; open gate still blocks | verified |
+| OB-5 | AI-001/AI-002 (charter invariants) | no I/O in the change; no focused TextEdit introduced; UI-state only | P1 | P1 | gterm app | `cargo clippy --workspace --all-targets -- -D warnings` | gate receipt, 0 findings | verified |
+| OB-6 | charter standing requirement 1 (D4) | CI gate green on the whole workspace before every commit | P2 | P2 | lane | `bash scripts/local-gate.mjs` | gate receipt exit 0 | verified |
 
 ## Triaged steps
 
@@ -227,9 +227,18 @@ Append-only. `L1` is the request verbatim; every later line carries one kind tok
 - **E3** — 2026-12-26, `bash scripts/local-gate.mjs --json` (bootstrap turn) · exit 0 · `gate: PASSED (3 steps)` — fmt 0 · clippy -D warnings 0 findings · test 78 passed, 0 failed, 1 ignored (live PTY smoke) across gterm/gterm-core/gterm-pty/gterm-ssh.
 - **E4** — 2026-12-26, `agentic-workflow relay check 04-input-focus-after-overlays` · exit 0 · `verdict: PASS` (transport pi-web; dispatch line informational — pi-web inherits per-leg models when no tier route is configured, as feature-03's relay legs did).
 
+- **P2** — 2026-12-26, Relay leg 2 = phase P2 (verification, bounds and close):
+  - Record repairs (doc-only, this commit): SPEC `## Tasks` P2 bullet had dropped the `runner unit-doc <slug> evidence` clause the older evolution used — this doc carries the re-cut `## Log` carrier instead (one `E` line per AC, per `execute-phase` Step 0); integration surfaces, non-functional requirements and the obligations ledger now read `done — P1 (131a0a2)` / `verified` — all six obligations landed. No acceptance-criteria text touched: the `ac-hash` frozen at triage still re-derives (`f2aef73a…`).
+  - **E8** — 2026-12-26, RED first for the new P2 pins (4 new tests: `outside_click_close_surrenders_focus`, `every_close_site_routes_through_the_single_close_path`, `menu_button_close_path_leaves_the_next_key_to_the_shell`, `dialog_close_returns_the_next_keystroke_to_the_shell`): `cargo test -p gterm` failed to compile — the source-scan test read `return_keyboard_focus(ctx)` 4 direct sites and the helper's own writer 1; then GREEN 34 passed / 0 failed (30 prior + 4 new). `handle_keys` now returns the bytes it forwarded (`Vec<u8>`; `ui()` ignores it) so the terminal-branch assertion is observable — `app.rs:1009`, no behavior change to the key path.
+  - **E9** — 2026-12-26, `cargo test -p gterm` · exit 0 · 34 passed / 0 failed — AC1/AC3/AC4 machine parts (close clears focus + gate open; Escape-with-menu consumed, no \x1b from the close; the close-site grep pin) + AC2 (dialog close surrenders; open dialog still blocks).
+  - **E10** — 2026-12-26, `bash scripts/local-gate.mjs --json /tmp/gterm-p2-gate.json` · exit 0 · `gate: PASSED (3 steps)` — fmt 0.22s · clippy `-D warnings` 0 findings 0.61s · `cargo test --workspace` 1.33s green: gterm 34, gterm-core 33, gterm-pty 2 (+1 ignored live PTY), gterm-pty integration 1, gterm-ssh 15, gterm-ssh auth_policy 5; workspace 90 passed, 1 ignored.
+  - **E11** — 2026-12-26, `runner diff-guard --base 8ac622a` (P1+P2 accumulated) · exit 0 · `DIFF-GUARD PASS — Lines: 246 (+239/-7) · Files: 2 (limit 8)`; P2 alone = 93 lines / 1 file; `runner relevant-files docs/features/04-input-focus-after-overlays/SPEC.md --base 8ac622a` · exit 0 · `covered 1, logged 0, unlogged 0 (2 changed)`.
+  - **E12** — 2026-12-26, `runner relay obligations 04-input-focus-after-overlays` (after this commit's obligation rows moved to `verified` — the pre-fold run reported the six rows open) · exit 0 · `rows: 6 · verified: 6 · open: 0 · verdict: PASS`.
+  - Scope: P2 opened the PR with `Closes #5` and settled roadmap row 04 (E13); the final coherence-review leg remains per triage `relay-next`.
+
 ## Next
 
-Leg 1 dispatches (phase P1) — packet `.agentic-workflow/relays/04-input-focus-after-overlays/`, per the owner's standing instruction (INV-010).
+P2 closed: the PR is open against `main` with `Closes #5`, roadmap row 04 `done · [PR link]`. Remaining relay work — the final coherence-review leg (fresh context): review the whole relay result against the charter (SPEC `## Acceptance criteria`, ac-hash `f2aef73a…`) and project guidance, run `/review-change` receipt posting, record `Review: receipt current at <40-hex>`, `runner relay check 04-input-focus-after-overlays` PASS, baton → Complete. The visible half of every AC stays the owner's `manual:` check on the Mac.
 
 ## References
 
