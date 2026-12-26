@@ -225,7 +225,7 @@ The router's relay line (verbatim): `relay: bootstrap-needed` · `relay-seam: as
 
 ## Next
 
-Triaged steps below; relay legs (owner standing answer) run the phases: legs 1–3 = P1/P2/P3, leg 4 = coherence review + final duty (push, PR `Closes #4`, /review-change receipt, `runner relay check` PASS, State: Complete).
+P3 closed: PR #21 open against `main` with `Closes #4` (settle commit); roadmap row 03 `done · [#21](…)`. Remaining relay work — leg 4 (coherence review per relay-runner): fresh-context review of the whole relay result against the charter and project guidance, `/review-change` receipt, `runner relay check` PASS, baton → Complete.
 
 ## References
 
