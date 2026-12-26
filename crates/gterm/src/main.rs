@@ -1,6 +1,7 @@
 use gterm_core::Config;
 
 mod app;
+mod connection_state;
 mod session;
 mod theme;
 

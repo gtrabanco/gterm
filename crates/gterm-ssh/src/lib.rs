@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod client;
 #[cfg(test)]
+mod connection_tests;
+#[cfg(test)]
 mod session_tests;
 pub mod target;
 pub use auth::{

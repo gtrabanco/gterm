@@ -12,7 +12,10 @@ badge on blocks, mouse line selection + copy, scrollback, live PTY resize,
 SSH exec into block output, remote interactive SSH sessions (PTY + shell
 channel per tab: `ssh host` at the local prompt opens one; keys, resize and
 alt-screen ride the same grid, one living session block until it closes),
-sftp drag & drop upload with progress.
+sftp drag & drop upload with progress, an always-visible SSH status bar
+(dot + state word + last-event reason) with an explicit manual reconnect
+(Reconnect button / ⌘K, both opening the pre-filled Connect dialog) — no
+silent auto-reconnect, no swallowed SSH errors.
 
 Known gaps (tracked for phase 2): no tabs/splits, no configurable
 keybindings yet, paste is plaintext only, block menu copy uses the egui
@@ -100,6 +103,15 @@ never by re-reading the screen`.
    it, heuristic bracketing is suspended while it runs and the block
    closes when the session ends (rerun disabled for it).
 
+6. **The status bar shows the connection, not silence.** gterm-ssh emits
+   typed state events (`Connecting` / `Connected` / `AuthFailed`,
+   `HostKeyChanged`, `Error`, `Closed`); a pure state machine in `gterm`
+   derives the bar's state and last-reason text each frame, so every
+   failure — including the host-key refusal — is legible without opening
+   logs. Reconnect is manual only, through the pre-filled Connect dialog.
+   The password never reaches the bar (the machine consumes typed events,
+   never credential strings).
+
 6. **Config is TOML with total defaults.** Missing file = working defaults
    (`SF Mono`, dark, 10k scrollback). Values are clamped, not rejected.
 
@@ -125,9 +137,10 @@ push to main.
       SSH exec + sftp drag & drop (last verified build, 3496af6)
 - [x] v0.1 — stability fixes carried over: no system-font fallback
       (startup freeze on macOS 27), build stamp on stderr
-- [ ] v0.2 — daily robustness: SSH auth/keyboard-interactive, remote
-      interactive PTY session, visible connection state, focus after
-      overlays, copy/rerun edge cases, scrollback perf budget (#2–#7)
+- [~] v0.2 — daily robustness: SSH auth/keyboard-interactive, remote
+      interactive PTY session, visible connection state (#2–#4 done),
+      focus after overlays, copy/rerun edge cases, scrollback perf budget
+      (#5–#7) remain
 - [ ] v0.3 — Warp look rebuilt in verified increments: top bar, sidebar
       tabs, block cards, pinned input, file viewer (#8)
 - [ ] v0.4 — own features: sftp v2 (progress/cancel/queue), workflows
