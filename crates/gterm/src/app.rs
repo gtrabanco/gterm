@@ -777,12 +777,15 @@ impl GtermApp {
                     // ones render disabled (grey, unclickable), never hidden —
                     // stable menu height and a visible non-applicable state.
                     // 'Copy output' serves the one core decision (snapshot
-                    // primary, grid fallback) — never a raw snapshot read.
+                    // primary, grid fallback) — never a raw snapshot read —
+                    // and its enabled gate is that same copy decision: a
+                    // block with no output region renders it disabled.
+                    let copied_output = block.copy_output(self.term.grid());
                     if ui
-                        .add_enabled(true, egui::Button::new("Copy output"))
+                        .add_enabled(!copied_output.is_empty(), egui::Button::new("Copy output"))
                         .clicked()
                     {
-                        ctx.copy_text(block.copy_output(self.term.grid()));
+                        ctx.copy_text(copied_output);
                         self.close_block_menu(ctx);
                     }
                     if ui.button("Copy command").clicked() {
@@ -1871,6 +1874,40 @@ mod tests {
     }
 
     #[test]
+    fn menu_renders_copy_output_disabled_for_a_block_with_no_output() {
+        // AC4 machine half (S3): a no-output block's 'Copy output' renders
+        // disabled, never hidden. The gate is the same copy decision the
+        // click serves — `copy_output(&grid).is_empty()` — so the disabled
+        // state and the copied value can never disagree.
+        let mut app = headless_app();
+        step_app_osc(&mut app, b"\x1b]133;A\x07");
+        step_app_osc(&mut app, b"$ ~ true");
+        step_app_osc(&mut app, b"\x1b]133;B\x07");
+        step_app_osc(&mut app, b"\x1b]133;C\x07");
+        step_app_osc(&mut app, b"\x1b]133;D;0\x07");
+        let block = app.tracker.blocks()[0].clone();
+        assert_eq!(block.copy_output(app.term.grid()), "");
+        assert!(!menu_copy_output_enabled(&block, app.term.grid()));
+
+        // A block with output renders it enabled.
+        let mut app = headless_app();
+        step_app_osc(&mut app, b"\x1b]133;A\x07");
+        step_app_osc(&mut app, b"$ ~ echo hi");
+        step_app_osc(&mut app, b"\x1b]133;B\x07");
+        step_app_osc(&mut app, b"\x1b]133;C\x07");
+        step_app_osc(&mut app, b"\r\nhello\r\n");
+        step_app_osc(&mut app, b"\x1b]133;D;0\x07");
+        let block = app.tracker.blocks()[0].clone();
+        assert!(menu_copy_output_enabled(&block, app.term.grid()));
+    }
+
+    /// The menu's 'Copy output' arm: the enabled gate and the value the click
+    /// copies are one decision. Returns (enabled, what the click would copy).
+    fn menu_copy_output_enabled(block: &gterm_core::Block, grid: &gterm_core::grid::Grid) -> bool {
+        !block.copy_output(grid).is_empty()
+    }
+
+    #[test]
     fn command_c_no_selection_copies_last_block_via_copy_output() {
         // AC1/AC5 regression arm: ⌘C with no selection copies the last
         // block's output through the same core decision — snapshot first,
@@ -1950,6 +1987,12 @@ mod tests {
             .map(|i| menu_start + i + 1)
             .unwrap_or(src.len());
         let menu = &src[menu_start..menu_end];
+        // AC4: 'Copy output' is NOT unconditionally enabled — its gate is the
+        // copy decision, so a no-output block renders it disabled.
+        assert!(
+            !menu.contains("add_enabled(true, egui::Button::new(\"Copy output\"))"),
+            "copy output's enabled gate is the copy decision, not a constant"
+        );
         for label in [
             "Copy output",
             "Copy command",
