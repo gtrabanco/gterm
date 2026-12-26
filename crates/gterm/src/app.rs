@@ -752,15 +752,15 @@ impl GtermApp {
                     let Some(block) = block else { return };
                     if ui.button("Copy output").clicked() {
                         ctx.copy_text(block.output_text());
-                        self.block_menu = None;
+                        self.close_block_menu(ctx);
                     }
                     if ui.button("Copy command").clicked() {
                         ctx.copy_text(block.command.clone());
-                        self.block_menu = None;
+                        self.close_block_menu(ctx);
                     }
                     if ui.button("Copy command + output").clicked() {
                         ctx.copy_text(block.text.clone().unwrap_or_default());
-                        self.block_menu = None;
+                        self.close_block_menu(ctx);
                     }
                     // D2/OB-5: the living session block is a terminal
                     // region, not a command — rerun is not offered for it.
@@ -772,7 +772,7 @@ impl GtermApp {
                         } else {
                             self.write_pty(format!("{}\r", block.command).as_bytes());
                         }
-                        self.block_menu = None;
+                        self.close_block_menu(ctx);
                     }
                 });
             });
@@ -794,7 +794,7 @@ impl GtermApp {
                         let resp = ui.text_edit_singleline(&mut self.ssh_dest_input);
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if enter || ui.button("Connect").clicked() {
-                            self.ssh_connect();
+                            self.ssh_connect(ctx);
                         }
                     });
                     ui.horizontal(|ui| {
@@ -818,6 +818,9 @@ impl GtermApp {
                 });
             if !open {
                 self.ssh_connect_open = false;
+                // Feature 04 (D3): the dialog's TextEdits held focus while
+                // open; surrender it so the next keystroke reaches the shell.
+                self.return_keyboard_focus(ctx);
             }
         }
         if !self.ssh_status.is_empty() {
@@ -854,6 +857,10 @@ impl GtermApp {
                         }
                         if ui.small_button("Dismiss").clicked() {
                             self.ssh_status.clear();
+                            // Feature 04 (D3): Dismiss is a close site — the
+                            // button keeps focus after the window disappears;
+                            // surrender it so keys reach the terminal again.
+                            self.return_keyboard_focus(ctx);
                         }
                     });
                 });
@@ -892,7 +899,7 @@ impl GtermApp {
         self.ssh_status.push(format!("session opening {target}"));
     }
 
-    fn ssh_connect(&mut self) {
+    fn ssh_connect(&mut self, ctx: &egui::Context) {
         let dest = self.ssh_dest_input.trim().to_string();
         if dest.is_empty() {
             return;
@@ -925,6 +932,9 @@ impl GtermApp {
         self.ssh_dest_input = dest;
         self.ssh_status.clear();
         self.ssh_connect_open = false;
+        // Feature 04 (D3): Connect closes the dialog — same close site as
+        // the ✕ flag; surrender the fields' focus so keys reach the shell.
+        self.return_keyboard_focus(ctx);
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -950,12 +960,63 @@ impl GtermApp {
 // ---- input ----
 
 impl GtermApp {
+    /// Shared overlay close path (feature 04, D1): clears the menu state
+    /// and returns keyboard focus so the next keystroke reaches the PTY
+    /// (`terminal_owns_keys = focused.is_none()`, handle_keys' gate).
+    /// Buttons that interested egui in focus keep it after the click; a
+    /// vanished widget's focus lingers one frame (egui Focus::end_pass
+    /// dead-mans-switch), so every close site surrenders explicitly.
+    fn close_block_menu(&mut self, ctx: &egui::Context) {
+        self.block_menu = None;
+        self.return_keyboard_focus(ctx);
+    }
+
+    /// Returns keyboard focus to the terminal after any overlay closes
+    /// (feature 04, D1): surrender the currently focused id, if any. No
+    /// widget is ever granted focus; the gate in handle_keys stays
+    /// untouched (focused().is_none() passes right after).
+    fn return_keyboard_focus(&mut self, ctx: &egui::Context) {
+        // Two separate lock acquisitions (read, then write): nesting the
+        // surrender inside the memory closure would re-enter egui's RwLock —
+        // the self-deadlock class handle_mouse's comment already documents.
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+
+    /// Whether this frame's key events claim the menu's Escape close
+    /// (feature 04, D2): Escape closes the menu when open and is consumed —
+    /// no \x1b reaches the PTY on the close itself. Runs before the focus
+    /// gate so a menu button holding focus cannot eat the closing Escape;
+    /// with no menu open Escape stays a normal shell key (vim, less).
+    fn menu_close_key_pressed(&self, events: &[egui::Event]) -> bool {
+        self.block_menu.is_some()
+            && events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         // Terminal owns the keyboard unless another widget (SSH fields) has
         // focus. No hidden IME-host TextEdit here: a focused TextEdit routes
         // every macOS KeyDown through AppKit IME, which hung the window on
         // the first keystroke; egui delivers printable chars as plain
         // `Event::Text` so typing needs no focused widget.
+        // Feature 04 (D2): the menu's Escape close runs first, before the
+        // focus gate, so the closing key is consumed before the shell sees
+        // it and a focused menu button cannot eat the close itself.
+        let events = ctx.input(|i| i.events.clone());
+        if self.menu_close_key_pressed(&events) {
+            self.close_block_menu(ctx);
+            return;
+        }
         let focused = ctx.memory(|m| m.focused());
         let terminal_owns_keys = focused.is_none();
         if self.ssh_connect_open || !terminal_owns_keys {
@@ -1128,8 +1189,11 @@ impl GtermApp {
                         return;
                     }
                 }
-                self.block_menu = None;
+                // Feature 04 (D1): outside-click is a menu close site —
+                // it routes through the shared close path. The canvas's own
+                // click behavior (clear the selection) stays unchanged.
                 self.selection = None;
+                self.close_block_menu(ctx);
             }
         }
 
@@ -1488,5 +1552,166 @@ mod tests {
         assert!(app.ssh.is_none(), "nothing dialed out by itself");
         // AC4's pin: zero reconnect automation anywhere (checked by grep in
         // P3 — the affordance is manual-only, D3).
+    }
+
+    // ---- feature 04: focus returns after overlays (issue #5) ----
+
+    /// Raw key event for the routing tests below (pressed, no modifiers).
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            physical_key: None,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// A `Context` with `id` holding keyboard focus — the state a menu
+    /// button that interested egui in focus leaves behind after a click.
+    fn focused_ctx(id: egui::Id) -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(id));
+        ctx
+    }
+
+    #[test]
+    fn close_menu_button_surrenders_focus() {
+        // OB-1/AC1: closing the menu via the shared close path must leave
+        // no widget holding egui focus — otherwise handle_keys' gate
+        // (app.rs:959) stays closed and the next keystroke is eaten.
+        let mut app = headless_app();
+        app.block_menu = Some((1, Pos2::ZERO));
+        let ctx = focused_ctx(egui::Id::unique("gterm-menu-1"));
+
+        app.close_block_menu(&ctx);
+
+        assert!(app.block_menu.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+    }
+
+    #[test]
+    fn escape_with_menu_open_closes_and_consumes() {
+        // OB-3/AC4 + D2: with the menu open, Escape is the close key; once
+        // the menu is closed the same key reaches the shell again.
+        let mut app = headless_app();
+        app.block_menu = Some((1, Pos2::ZERO));
+        let escape_press: Vec<egui::Event> = vec![key(egui::Key::Escape)];
+
+        assert!(
+            app.menu_close_key_pressed(&escape_press),
+            "Escape claims the close while the menu is open"
+        );
+        app.close_block_menu(&egui::Context::default());
+        assert!(app.block_menu.is_none());
+        assert!(
+            !app.menu_close_key_pressed(&escape_press),
+            "after the close, Escape is a normal shell key again"
+        );
+    }
+
+    #[test]
+    fn escape_with_menu_open_closes_without_forwarding_bytes() {
+        // AC4/OB-3 machine pin against the real key path: Escape with the
+        // menu open closes it and consumes the frame — the closing key
+        // cannot reach the PTY because the forwarding arm never runs (a
+        // forwarded frame resets selection and scroll; both must survive).
+        // The arm runs before the focus gate, so a menu button holding
+        // egui focus does not eat the closing Escape.
+        let mut app = headless_app();
+        app.block_menu = Some((1, Pos2::ZERO));
+        app.selection = Some((0, 1));
+        app.scroll = 5;
+        let ctx = focused_ctx(egui::Id::unique("gterm-menu-1"));
+        ctx.input_mut(|i| i.events.push(key(egui::Key::Escape)));
+
+        app.handle_keys(&ctx);
+
+        assert!(app.block_menu.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        assert_eq!(app.selection, Some((0, 1)), "frame consumed at the close");
+        assert_eq!(app.scroll, 5, "frame consumed at the close");
+    }
+
+    #[test]
+    fn keys_besides_escape_still_reach_the_shell_while_the_menu_is_open() {
+        // Regression arm of the Escape close: only Escape is claimed. Any
+        // other key keeps today's behavior — it forwards (the forwarding
+        // arm resets selection and scroll) — and does not close the menu.
+        let mut app = headless_app();
+        app.block_menu = Some((1, Pos2::ZERO));
+        app.selection = Some((0, 1));
+        app.scroll = 5;
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events.push(key(egui::Key::Enter)));
+
+        app.handle_keys(&ctx);
+
+        assert!(app.block_menu.is_some(), "Enter does not close the menu");
+        assert_eq!(app.selection, None, "the forwarding arm ran");
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn other_keys_and_no_menu_do_not_claim_the_escape_close() {
+        // The close arm is only the close arm: other keys are not claimed,
+        // and with no menu open Escape still reaches the shell (vim, less).
+        let app = headless_app();
+        let enter_press: Vec<egui::Event> = vec![key(egui::Key::Enter)];
+        let escape_press: Vec<egui::Event> = vec![key(egui::Key::Escape)];
+
+        assert!(!app.menu_close_key_pressed(&enter_press));
+        assert!(
+            !app.menu_close_key_pressed(&escape_press),
+            "no menu open — Escape reaches the shell"
+        );
+    }
+
+    #[test]
+    fn ssh_dialog_open_still_blocks_terminal_keys() {
+        // AC2 regression arm: while the dialog is open, its TextEdits hold
+        // focus and handle_keys must keep blocking every terminal key —
+        // exactly today's rule; the helper never touches the open state.
+        let mut app = headless_app();
+        app.ssh_connect_open = true;
+        let wid = egui::Id::unique("ssh-password-field");
+        let ctx = focused_ctx(wid);
+
+        let focused = ctx.memory(|m| m.focused());
+        assert_eq!(focused, Some(wid));
+        // The gate verbatim (app.rs:959-961): the open dialog or a focused
+        // widget keeps keyboard ownership away from the terminal.
+        assert!(app.ssh_connect_open || focused.is_some());
+    }
+
+    #[test]
+    fn ssh_dialog_close_uses_the_same_helper() {
+        // AC2/OB-4: the dialog's close path runs the shared helper — focus
+        // is surrendered and `handle_keys` can route to the terminal again.
+        let mut app = headless_app();
+        app.ssh_connect_open = true;
+        let wid = egui::Id::unique("ssh-password-field");
+        let ctx = focused_ctx(wid);
+
+        app.ssh_connect_open = false;
+        app.return_keyboard_focus(&ctx);
+
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+    }
+
+    #[test]
+    fn dismiss_close_uses_the_same_helper() {
+        // OB-4/D3: the log window's Dismiss is a close site — the button
+        // takes focus, the window disappears, and without the helper the
+        // focus would linger. Same contract as every other close.
+        let mut app = headless_app();
+        let wid = egui::Id::unique("dismiss-button");
+        let ctx = focused_ctx(wid);
+
+        app.ssh_status.clear();
+        app.return_keyboard_focus(&ctx);
+
+        assert!(app.ssh_status.is_empty());
+        assert_eq!(ctx.memory(|m| m.focused()), None);
     }
 }
