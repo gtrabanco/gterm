@@ -85,19 +85,19 @@ Induced from the issue's scenarios; each verified where the sandbox can verify i
 
 | Surface or consumer | Wiring this unit delivers | Status |
 |---------------------|--------------------------|--------|
-| `gterm` ⋮ block menu | every action rendered; non-applicable → `add_enabled(false)`; Copy output → `copy_output(&grid)` | planned — P1 |
-| `gterm` ⌘C (no selection) | last-block copy routes through the same core decision | planned — P1 |
-| `gterm` rerun arms | routing unchanged (PTY vs SSH by `ssh_block_ids`); decision-tested | planned — P1 |
+| `gterm` ⋮ block menu | every action rendered; non-applicable → `add_enabled(false)`; Copy output → `copy_output(&grid)`, its enabled gate that same decision | done — P1 (d0717f4) + P2 (5331b5b) |
+| `gterm` ⌘C (no selection) | last-block copy routes through the same core decision | done — P1 (d0717f4) |
+| `gterm` rerun arms | routing unchanged (PTY vs SSH by `ssh_block_ids`); decision-tested | done — P1 (d0717f4) |
 
 ## Non-functional requirements
 
 | Requirement | Applies to | Status |
 |-------------|-----------|--------|
-| stability (charter optimization target) | the copy decision is pure core logic behind tests-first; the fallback read is the grid the app already renders from (no new I/O class, AI-002 holds) | planned — P1 |
-| error states | no new failure modes: absent lines are skipped in the fallback; empty copy is the declared end state, never a panic | planned — P1 |
+| stability (charter optimization target) | the copy decision is pure core logic behind tests-first; the fallback read is the grid the app already renders from (no new I/O class, AI-002 holds) | done — P1 (d0717f4) |
+| error states | no new failure modes: absent lines are skipped in the fallback; empty copy is the declared end state, never a panic | done — P1 (d0717f4) |
 | security-by-default | n/a — no secrets, no input trust surface; clipboard content is the block's own text only | n/a |
 | observability | n/a — no metrics in scope; the gate + decision tests are the observable | n/a |
-| a11y | disabled menu items keep the menu's height stable and give a visible (grey) non-applicable state instead of a disappearing item | planned — P1 |
+| a11y | disabled menu items keep the menu's height stable and give a visible (grey) non-applicable state instead of a disappearing item | done — P1 (d0717f4) + P2 gate on the copy decision (5331b5b) |
 | i18n-and-copy | n/a — no UI strings added or changed (menu labels unchanged; es/en not built per charter §i18n) | n/a |
 
 ## Retirements
@@ -240,17 +240,28 @@ Append-only. `L1` is the request verbatim; every later line carries one kind tok
 - **E9** — 2026-12-26, `agentic-workflow phase-lint docs/features/05-block-copy-rerun/SPEC.md` · exit 0 · `verdict PASS` — P1–P5 all 6/6 (P1 core copy decision · P2 app wiring · P3 menu disabled-render · P4 rerun routing · P5 verification close); `agentic-workflow unit-doc 05-block-copy-rerun validate` · exit 0 · `ok: true, violations: []`.
 - **L3** — 2026-12-26, record repair (leg 1): this Log's defining event and evidence rows had been written BEFORE any leg ran, describing code (a `copy_output` implementation, app wiring, a PR, a review receipt) that did not exist — leg 1 opened to a baton asserting bootstrap-only and a code tree with no `copy_output`, no `add_enabled`, and git history ending at the bootstrap commit (b4c3111, 19:04). The trusted surface was the baton; every claim entered above as L2/P2/R1/G1 was verified against reality and rewritten from evidence now backed by actual runs (E5–E8). No work was silently discarded — none existed. The misleading shapes (a P2 row with a placeholder `#<PR>`, an R1 row citing `<PR-head-sha>`) existed only here, never in a shipped artifact; leg 2 keeps the same verification.
 
-- **P2** — 2026-12-26, Relay leg 2 = phase P2 (verification, bounds and close) — OPEN: roadmap row 05 settles `done · #<PR>` via the crate's writer; PR with `Closes #6`; obligations OB-1..OB-7 re-checked; retirement sweep re-run at close (`rg -n "output_text" crates/` → 0).
+- **P2** — 2026-12-26, Relay leg 2 = phase P2 (verification, bounds and close) — DONE: AC4 gap found and repaired (the menu's Copy output gate was a constant `true`; a no-output block must render it disabled), evidence rows E10–E15 executed fresh, roadmap row 05 settled via the crate's writer, PR #23 open with `Closes #6`, obligations re-verified 7/7, retirement sweep re-run → 0.
+  - **E10** — 2026-12-26, RED first for the AC4 pin: `cargo test -p gterm` → 1 failed (`menu_labels_render_alongside_their_enabled_gates`: copy output's enabled gate is the copy decision, not a constant) · 40 passed; then GREEN after the gate `!copied_output.is_empty()` replaced the constant — 41 passed. The new test `menu_renders_copy_output_disabled_for_a_block_with_no_output` drives the real decision: no-output block → copy is `""` → gate false; output block → enabled.
+  - **E11** — 2026-12-26, `cargo test -p gterm-core` · exit 0 · 42 passed / 0 failed; `cargo test -p gterm` · exit 0 · 41 passed / 0 failed.
+  - **E12** — 2026-12-26, `bash scripts/local-gate.mjs --json /tmp/gterm-p2-gate.json` · exit 0 · `gate: PASSED (3 steps)` — fmt 0 · clippy `-D warnings` 0 findings · `cargo test --workspace` green (workspace 106 passed, 1 ignored live-PTY smoke).
+  - **E13** — 2026-12-26, retirement sweep re-run at close: `rg -n "output_text" crates/` → 0 hits (exit 1), `rg -c "fn output_text" crates/` → 0 hits — the pin test builds the retired name at compile time so the sweep stays clean.
+  - **E14** — 2026-12-26, `agentic-workflow relay obligations 05-block-copy-rerun` · exit 0 · `rows: 7 · verified: 7 · open: 0 · verdict: PASS`.
+  - **E15** — 2026-12-26, `agentic-workflow diff-guard --base d0717f4` · exit 0 · `DIFF-GUARD PASS — 49 lines (+46/-3) · 1 file (limit 8)` for the P2 commit (5331b5b); the unit's accumulated diff vs main (913 lines / 8 files including docs) is the bootstrap+P1+P2 sum, the P1 commit d0717f4 recorded at 384/1200 lines budget at the relay level.
+  - **E16** — 2026-12-26, `agentic-workflow phase-lint docs/features/05-block-copy-rerun/SPEC.md` · exit 0 · `verdict PASS` (5/5 phases 6/6); `agentic-workflow unit-doc 05-block-copy-rerun validate` · exit 0 · `ok: true, violations: []`; `agentic-workflow roadmap-settle --root .` · exit 0 · `verdict: PASS` (0 violations).
+  - **E17** — 2026-12-26, ac-hash integrity: `## Acceptance criteria` section bytes re-hashed with the runner's own `sectionText` reader → `30ebec62dee2db512eb3bd4e9f109136c187f62b0395a9ac514bb9ea788ca206` matches the frontmatter exactly (AC text untouched by P2).
+  - **E18** — 2026-12-26, forge: branch `feat/05-block-copy-rerun` pushed (origin), PR #23 opened against `main` with `Closes #6` (https://github.com/gtrabanco/gterm/pull/23); roadmap row 05 settled through the crate's writer `ceremony roadmap row-upsert` → `done · [#23](https://github.com/gtrabanco/gterm/pull/23)`.
+  - Scope: the P2 commit fixed the AC4 disabled-gate gap (5331b5b) and the docs commit carries the evidence rows, the README claim currency, and the FEATURE_MAP row. Remaining relay work — the final coherence-review leg (leg 3).
 - **R1** — 2026-12-26, review-change (final coherence review, leg 3) — OPEN, performed by the leg-3 fresh context over the whole relay result (fused-inline topology per the triage's relay-next), not pre-recorded here.
-- **G1** — 2026-12-26, `bash scripts/local-gate.mjs` — re-run at each leg's close (checks re-executed, never carried forward).
+- **G1** — 2026-12-26, `bash scripts/local-gate.mjs` — re-run at each leg's close (checks re-executed, never carried forward); P2 close run: PASSED (3 steps), see E12.
 
 ## Next
 
-Leg 1 ran in this session; the next action is leg 2 = phase P2 (verification, bounds and close): re-run evidence rows into the `## Log`, re-check obligations OB-1..OB-7, re-run the retirement sweep pins, settle roadmap row 05 via the crate's writer, open the PR with `Closes #6`. After it: leg 3 = coherence review of the whole relay result + final duty (push, PR receipt, `Review:` line, baton → Complete). The visible half of every AC stays the owner's `manual:` check on the Mac; the SSH rerun edge (S2/S4) specifically demands a live-server check by the owner (INV-006).
+Leg 2 (P2) closed: AC4's disabled gate repaired (5331b5b), evidence rows E10–E18 executed fresh, roadmap row 05 settled `done · [#23](https://github.com/gtrabanco/gterm/pull/23)`, PR #23 open with `Closes #6`. Remaining relay work — the final coherence-review leg (leg 3, fresh context): review the whole relay result against the charter (SPEC `## Acceptance criteria`, ac-hash `30ebec62…`) and project guidance, record the review receipt at the PR head, `Review: receipt current at <40-hex>`, `runner relay check 05-block-copy-rerun` PASS, baton → Complete. The visible half of every AC stays the owner's `manual:` check on the Mac; the SSH rerun edge (S2/S4) specifically demands a live-server check by the owner (INV-006).
 
 ## References
 
 - forge issue #6 (https://github.com/gtrabanco/gterm/issues/6)
+- PR #23 — https://github.com/gtrabanco/gterm/pull/23 (the settle commit carries this URL)
 - roadmap row 05 (`docs/ROADMAP.md` §Features)
 - unit-04 precedent (`docs/features/04-input-focus-after-overlays/`) — lane shape, standing instruction receipts
 - egui 0.38 `Response::add_enabled` — version-pin receipt, INV-007
